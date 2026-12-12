@@ -26,9 +26,11 @@ steps:
 1. Unknown-macro errors on their own are ignored. The empty expansion is
    correct for statement-level and item-level calls such as
    `` `uvm_info(...) `` or `` `uvm_object_utils(T) ``.
-2. If the empty expansion breaks the parse (the macro is used inside an
-   expression), svfmt parses again with **stub definitions**:
+2. If the empty expansion breaks the parse, svfmt parses again with
+   **stub definitions**:
    - the arity comes from the call;
+   - an unknown macro where slang expects a default clocking skew expands
+     to `#0`;
    - an object-like macro, or a call in expression position, expands to the
      placeholder `__svfmt_macro__`;
    - other calls expand to nothing.

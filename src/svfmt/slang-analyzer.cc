@@ -1810,6 +1810,7 @@ bool InsideBegin(std::string_view text, size_t pos) {
 
 std::vector<std::string> StubDefinitions(std::string_view text,
                                          const std::vector<size_t> &usage_offsets,
+                                         const std::set<size_t> &clocking_skew_offsets,
                                          bool items_empty) {
   struct Info {
     int arity = -1;  // -1: used without parentheses
@@ -1827,6 +1828,7 @@ std::vector<std::string> StubDefinitions(std::string_view text,
     bool begin_stmt = false;    // "`M begin" as a statement: "if (1)"
     bool if_body = false;       // "if (c) `M(a); else": the ';' ends the body
     bool trailing = false;      // follows a complete list element
+    bool clocking_skew = false;
   };
   std::map<std::string, Info> infos;
   // Ends of macro uses that complete an operand, in source order.
@@ -1841,6 +1843,7 @@ std::vector<std::string> StubDefinitions(std::string_view text,
     std::string name(text.substr(offset + 1, end - offset - 1));
     if (name.empty()) continue;
     Info &info = infos[name];
+    info.clocking_skew |= clocking_skew_offsets.contains(offset);
     // Arity: count top-level commas inside the argument list.
     // slang accepts whitespace between a macro name and its arguments.
     while (end < text.size() && (text[end] == ' ' || text[end] == '\t')) ++end;
@@ -2021,7 +2024,8 @@ std::vector<std::string> StubDefinitions(std::string_view text,
       }
       def += ')';
     }
-    if (info.assertion) def += " assert";
+    if (info.clocking_skew) def += " #0";
+    else if (info.assertion) def += " assert";
     else if (info.begin_item != info.begin_stmt && !info.expression) {
       def += info.begin_item ? " initial" : " if (1)";
     }
@@ -2420,10 +2424,14 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
     // Missing `include files are fine too: the formatter never needs their
     // contents (macros they define become unknown macros).
     std::vector<size_t> unknown_macros;
+    std::set<size_t> clocking_skew_offsets;
     bool other_errors = false;
     for (const auto &diag : diagnostics) {
       if (!is_error(diag)) continue;
       if (diag.code == slang::diag::CouldNotOpenIncludeFile) continue;
+      if (diag.code == slang::diag::ExpectedClockingSkew && diag.location.buffer() == buffer.id) {
+        clocking_skew_offsets.insert(NextCodeStart(parse_text, diag.location.offset()));
+      }
       // An unknown macro used in the body of a macro defined in this file
       // is reported at the expansion; its text is in the `define body.
       const slang::SourceLocation original =
@@ -2443,8 +2451,9 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
     // "f(`M(1) + 8)" becomes "f(+8)". Re-parse with stubs whenever a stub
     // would expand to something.
     std::vector<std::string> stubs =
-        options.stubbed_macros.empty() ? StubDefinitions(text, unknown_macros, false)
-                                       : std::vector<std::string>{};
+        options.stubbed_macros.empty()
+            ? StubDefinitions(text, unknown_macros, clocking_skew_offsets, false)
+            : std::vector<std::string>{};
     const bool nonempty_stub = std::any_of(stubs.begin(), stubs.end(),
                                            [](const std::string &d) { return d.back() != ')'; });
     // No stub could be made (e.g. an escaped macro name): retrying would
@@ -2456,7 +2465,8 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
       auto retry = AnalyzeWithMode(text, filename, stubbed, mode, all_branches);
       if (!retry.ok()) {
         // Try again with argument-less item macros expanding to nothing.
-        std::vector<std::string> alt = StubDefinitions(text, unknown_macros, true);
+        std::vector<std::string> alt =
+            StubDefinitions(text, unknown_macros, clocking_skew_offsets, true);
         if (alt != stubs) {
           stubbed.stubbed_macros = std::move(alt);
           auto retry2 = AnalyzeWithMode(text, filename, stubbed, mode, all_branches);
