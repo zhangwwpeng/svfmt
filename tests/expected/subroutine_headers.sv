@@ -7,12 +7,15 @@ module m;
                                                  input bit [5:0] mode_i, input bit [3:0][31:0] iv_i,
                                                  input bit [2:0] key_len_i);
   endfunction
+
   function void f3(int aaaaaaaaaaaaaaaaaaaa, int bbbbbbbbbbbbbbbbbbbbbbbb,
                    int cccccccccccccccccccccccc, int dddddddddddddddddd);
   endfunction
+
   function int short_f(int a, int b);
     return a + b;
   endfunction
+
   task automatic sv_task_with_many_arguments(
       input bit impl_i,
       input bit op_i,
@@ -21,8 +24,10 @@ module m;
       input bit [2:0] key_len_i
   );
   endtask
+
   task t_short(int a, int b);
   endtask
+
   task t_one_long_port(
       input logic [SOME_PARAMETER_WIDTH-1:0] a_single_port_with_a_long_name_that_does_not_fit
   );

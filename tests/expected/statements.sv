@@ -22,6 +22,7 @@ module m;
   function automatic int add(input int a, input int b);
     return a + b;
   endfunction
+
   task t;
     begin
       #10;

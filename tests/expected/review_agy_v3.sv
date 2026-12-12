@@ -40,6 +40,7 @@ module m5;
       input logic [$clog2(PARAM_WIDTH)-1:0] port_a);
     return 0;
   endfunction
+
   function automatic logic [$clog2(PARAM_WIDTH_LONG_NAME)-1:0] my_very_long_function_name_without_any_parens;
     return 0;
   endfunction

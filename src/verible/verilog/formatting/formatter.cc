@@ -98,8 +98,9 @@ using partition_node_type = VectorTree<TreeViewNodeInfo<TokenPartitionTree>>;
 class Formatter {
  public:
   Formatter(const verible::TextStructureView &text_structure,
-            const FormatStyle &style)
-      : text_structure_(text_structure), style_(style) {}
+            const FormatStyle &style, bool separate_member_subroutines = true)
+      : text_structure_(text_structure), style_(style),
+        separate_member_subroutines_(separate_member_subroutines) {}
 
   // Formats the source code
   Status Format(const ExecutionControl &);
@@ -119,10 +120,13 @@ class Formatter {
 
   // The style configuration for the formatter
   FormatStyle style_;
+  const bool separate_member_subroutines_;
 
   // Ranges of text where formatter is disabled (by comment directives).
   ByteOffsetSet disabled_ranges_;
   bool line_limited_ = false;
+
+  std::set<int> member_blank_line_offsets_;
 
   // Set of formatted lines, populated by calling Format().
   std::vector<verible::FormattedExcerpt> formatted_lines_;
@@ -451,6 +455,12 @@ static std::vector<std::pair<bool, size_t>> IntrinsicLineNumbers(std::string_vie
 static verible::LineTerminatorStyle DetermineOutputLineTerminator(
     verible::LineTerminatorOptionStyle from_options, std::string_view text);
 
+static Status FormatParsedVerilog(
+    const verible::TextStructureView &text_structure, std::string_view filename,
+    const FormatStyle &style, std::string *formatted_text,
+    const LineNumberSet &lines, const ExecutionControl &control,
+    bool separate_member_subroutines);
+
 // svfmt: an inactive `ifdef / `else branch is kept verbatim when the branches
 // cannot be parsed together (e.g. a missing ',' that is an error only once
 // both branches are active). Such a branch is formatted on its own, inside a
@@ -621,7 +631,9 @@ std::optional<std::string> FormatBranch(std::string_view branch, std::optional<s
     control.stream = &sink;
     control.verify_convergence = false;
     std::string formatted;
-    if (!FormatVerilog(analyzer->get()->Data(), filename, style, &formatted, {}, control).ok()) {
+    const Status status = FormatParsedVerilog(analyzer->get()->Data(), filename,
+                                              style, &formatted, {}, control, false);
+    if (!status.ok()) {
       continue;
     }
 
@@ -758,12 +770,12 @@ std::string PreformatDisabledBranches(std::string_view text, std::string_view fi
 
 }  // namespace
 
-absl::Status FormatVerilog(const verible::TextStructureView &text_structure,
-                           std::string_view filename, const FormatStyle &style,
-                           std::string *formatted_text,
-                           const verible::LineNumberSet &lines,
-                           const ExecutionControl &control) {
-  Formatter fmt(text_structure, style);
+static Status FormatParsedVerilog(
+    const verible::TextStructureView &text_structure, std::string_view filename,
+    const FormatStyle &style, std::string *formatted_text,
+    const LineNumberSet &lines, const ExecutionControl &control,
+    bool separate_member_subroutines) {
+  Formatter fmt(text_structure, style, separate_member_subroutines);
   fmt.SelectLines(lines);
 
   // Format code.
@@ -795,6 +807,14 @@ absl::Status FormatVerilog(const verible::TextStructureView &text_structure,
   }
 
   return format_status;
+}
+
+Status FormatVerilog(const verible::TextStructureView &text_structure,
+                     std::string_view filename, const FormatStyle &style,
+                     std::string *formatted_text, const LineNumberSet &lines,
+                     const ExecutionControl &control) {
+  return FormatParsedVerilog(text_structure, filename, style, formatted_text,
+                             lines, control, true);
 }
 
 Status FormatVerilog(std::string_view text, std::string_view filename,
@@ -1244,6 +1264,89 @@ static void DisableSyntaxBasedRanges(ByteOffsetSet *disabled_ranges,
   **/
 }
 
+static bool IsSubroutineDefinition(const verible::Symbol *member) {
+  using slang::syntax::SyntaxKind;
+  const auto *node = verible::MaybeNode(member);
+  return node && node->MatchesTagAnyOf(
+                     {SyntaxKind::FunctionDeclaration, SyntaxKind::TaskDeclaration});
+}
+
+static bool IsMemberSubroutine(const verible::Symbol *member) {
+  using slang::syntax::SyntaxKind;
+  if (IsSubroutineDefinition(member)) return true;
+  const auto *node = verible::MaybeNode(member);
+  return node && node->MatchesTag(SyntaxKind::ClassMethodDeclaration) &&
+         std::any_of(node->children().begin(), node->children().end(),
+                     [](const verible::SymbolPtr &child) {
+                       return IsSubroutineDefinition(child.get());
+                     });
+}
+
+static std::optional<int> MemberBlankLineOffset(
+    const verible::TokenInfo &previous, const verible::TokenInfo &next,
+    const verible::TokenSequence &tokens, std::string_view text,
+    const ByteOffsetSet &disabled_ranges) {
+  const int start = previous.right(text);
+  const int end = next.left(text);
+  if (start > end || next.text().starts_with('`')) {
+    return std::nullopt;
+  }
+  const auto disabled = disabled_ranges.LowerBound(previous.left(text));
+  if (disabled != disabled_ranges.end() && disabled->first < next.right(text)) {
+    return std::nullopt;
+  }
+
+  std::optional<int> leading_comment;
+  int newlines = 0;
+  auto token = std::lower_bound(tokens.begin(), tokens.end(), start,
+                                [text](const verible::TokenInfo &token, int offset) {
+                                  return token.left(text) < offset;
+                                });
+  for (; token != tokens.end() && token->left(text) < end; ++token) {
+    const auto kind = verilog_tokentype(token->token_enum());
+    if (kind == TK_SPACE) continue;
+    if (kind == TK_NEWLINE) {
+      if (++newlines == 2) return std::nullopt;
+    } else if (IsComment(kind)) {
+      if (newlines != 0 && !leading_comment) leading_comment = token->left(text);
+      newlines = 0;
+    } else {
+      return std::nullopt;
+    }
+  }
+  return leading_comment.value_or(end);
+}
+
+static void FindMemberBlankLineOffsets(
+    const verible::SyntaxTreeNode &node, const verible::TokenSequence &tokens,
+    std::string_view text, const ByteOffsetSet &disabled_ranges,
+    std::set<int> *offsets) {
+  using svfmt::ListKind;
+  if (node.MatchesTagAnyOf({ListKind::ClassDeclaration_items,
+                           ListKind::ModuleDeclaration_members,
+                           ListKind::CheckerDeclaration_members})) {
+    const verible::SyntaxTreeLeaf *previous = nullptr;
+    for (const auto &member : node.children()) {
+      if (!IsMemberSubroutine(member.get())) {
+        previous = nullptr;
+        continue;
+      }
+      const auto *first = verible::GetLeftmostLeaf(*member);
+      if (previous && first) {
+        const auto offset = MemberBlankLineOffset(previous->get(), first->get(),
+                                                  tokens, text, disabled_ranges);
+        if (offset) offsets->insert(*offset);
+      }
+      previous = verible::GetRightmostLeaf(*member);
+    }
+  }
+  for (const auto &child : node.children()) {
+    if (const auto *child_node = verible::MaybeNode(child.get())) {
+      FindMemberBlankLineOffsets(*child_node, tokens, text, disabled_ranges, offsets);
+    }
+  }
+}
+
 static std::optional<std::string> ShiftedBlockComment(
     const verible::FormattedExcerpt &line, std::string_view full_text,
     const ByteOffsetSet &disabled_ranges);
@@ -1543,6 +1646,16 @@ Status Formatter::Format(const ExecutionControl &control) {
     }
   }
 
+  if (separate_member_subroutines_) {
+    if (const auto *root = verible::MaybeNode(text_structure_.SyntaxTree().get())) {
+      FindMemberBlankLineOffsets(*root, token_stream, full_text, disabled_ranges_,
+                                 &member_blank_line_offsets_);
+      if (!member_blank_line_offsets_.empty() && !IntrinsicLineNumbers(full_text).empty()) {
+        member_blank_line_offsets_.clear();
+      }
+    }
+  }
+
   // svfmt: a line-oriented directive ("`line `N `f(x) 1", "`include `F(x)")
   // stays on its input line: its macro calls may have become partitions of
   // their own.
@@ -1775,7 +1888,11 @@ Status Formatter::Format(const ExecutionControl &control) {
       return !line.Tokens().empty() &&
              disabled_ranges_.Contains(line.Tokens().front().token->left(full_text));
     };
-    if (!formatted_lines_.empty() && in_disabled_range(formatted_lines_.back())) {
+    const bool starts_after_member_blank_line =
+        !uwline.IsEmpty() && member_blank_line_offsets_.contains(
+                                 uwline.TokensRange().front().token->left(full_text));
+    if (starts_after_member_blank_line ||
+        (!formatted_lines_.empty() && in_disabled_range(formatted_lines_.back()))) {
       continuation_comment_aligner.Reset();
     }
     // svfmt: the first token of the previous line gets its indentation now
@@ -2065,6 +2182,9 @@ void Formatter::Emit(bool include_disabled, std::ostream &stream) const {
         !disabled_ranges_.Contains(previous_token->left(full_text)) &&
         !disabled_ranges_.Contains(front_offset);
     if (!attach_semicolon) {
+      if (!line.Tokens().empty() && member_blank_line_offsets_.contains(front_offset)) {
+        verible::EmitLineTerminator(out_terminator, stream);
+      }
       FormatWhitespaceWithDisabledByteRanges(full_text, leading_whitespace,
                                              disabled_ranges_, include_disabled,
                                              stream, out_terminator);
