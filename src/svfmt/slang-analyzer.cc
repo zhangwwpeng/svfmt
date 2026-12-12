@@ -1556,6 +1556,13 @@ bool IsIdentChar(char c) {
   return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
 }
 
+std::string_view MacroNameAt(std::string_view text, size_t offset) {
+  if (offset >= text.size() || text[offset] != '`') return {};
+  size_t end = offset + 1;
+  while (end < text.size() && IsIdentChar(text[end])) ++end;
+  return text.substr(offset + 1, end - offset - 1);
+}
+
 // Whether the '{' or ';' at `pos` is inside the braces of a struct or union
 // ("struct packed {", "union soft {").
 bool InStructBody(std::string_view text, size_t pos) {
@@ -1808,6 +1815,75 @@ bool InsideBegin(std::string_view text, size_t pos) {
   return depth > 0;
 }
 
+bool ContainsIdentifier(std::string_view text, std::string_view name) {
+  for (size_t pos = text.find(name); pos != std::string_view::npos;
+       pos = text.find(name, pos + 1)) {
+    const size_t end = pos + name.size();
+    if ((pos == 0 || !IsIdentChar(text[pos - 1])) &&
+        (end == text.size() || !IsIdentChar(text[end]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<std::string> UnusedStubName(
+    size_t length, std::string_view text, const std::vector<std::string> &defines,
+    const std::set<std::string> &aliases) {
+  constexpr std::string_view initial = "_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  constexpr std::string_view rest = "_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789$";
+  std::string candidate(length, '_');
+  for (;;) {
+    if (LexerFacts::getDirectiveKind(candidate, true) == SyntaxKind::MacroUsage &&
+        !aliases.contains(candidate) && !ContainsIdentifier(text, candidate) &&
+        std::none_of(defines.begin(), defines.end(), [&](std::string_view define) {
+          return ContainsIdentifier(define, candidate);
+        })) {
+      return candidate;
+    }
+    size_t index = candidate.size();
+    while (index > 0) {
+      --index;
+      const auto alphabet = index == 0 ? initial : rest;
+      const size_t next = alphabet.find(candidate[index]) + 1;
+      candidate[index] = next == alphabet.size() ? alphabet.front() : alphabet[next];
+      if (next != alphabet.size()) break;
+    }
+    if (index == 0 && candidate.front() == initial.front()) return std::nullopt;
+  }
+}
+
+std::string ClockingSkewStubText(
+    std::string_view text, const std::vector<size_t> &usage_offsets,
+    const std::set<size_t> &clocking_skew_offsets,
+    const std::vector<std::string> &defines) {
+  if (clocking_skew_offsets.empty()) return {};
+  std::map<std::string_view, std::vector<size_t>> skew_uses;
+  std::set<std::string_view> other_names;
+  for (const size_t offset : usage_offsets) {
+    const auto name = MacroNameAt(text, offset);
+    if (name.empty()) continue;
+    if (clocking_skew_offsets.contains(offset)) {
+      skew_uses[name].push_back(offset);
+    } else {
+      other_names.insert(name);
+    }
+  }
+  std::string stub_text;
+  std::set<std::string> aliases;
+  for (const auto &[name, offsets] : skew_uses) {
+    if (!other_names.contains(name)) continue;
+    const auto alias = UnusedStubName(name.size(), text, defines, aliases);
+    if (!alias) continue;
+    aliases.insert(*alias);
+    if (stub_text.empty()) stub_text = text;
+    for (const size_t offset : offsets) {
+      stub_text.replace(offset + 1, name.size(), *alias);
+    }
+  }
+  return stub_text;
+}
+
 std::vector<std::string> StubDefinitions(std::string_view text,
                                          const std::vector<size_t> &usage_offsets,
                                          const std::set<size_t> &clocking_skew_offsets,
@@ -1836,12 +1912,10 @@ std::vector<std::string> StubDefinitions(std::string_view text,
   std::vector<size_t> offsets = usage_offsets;
   std::sort(offsets.begin(), offsets.end());
   for (size_t offset : offsets) {
-    if (offset >= text.size() || text[offset] != '`') continue;
-    bool after_operand = false;
-    size_t end = offset + 1;
-    while (end < text.size() && IsIdentChar(text[end])) ++end;
-    std::string name(text.substr(offset + 1, end - offset - 1));
+    const std::string name(MacroNameAt(text, offset));
     if (name.empty()) continue;
+    bool after_operand = false;
+    size_t end = offset + 1 + name.size();
     Info &info = infos[name];
     info.clocking_skew |= clocking_skew_offsets.contains(offset);
     // Arity: count top-level commas inside the argument list.
@@ -2342,9 +2416,9 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::Analyze(
 // registers its path twice); such input is rejected like any other.
 absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithMode(
     std::string_view text, std::string_view filename, const AnalyzerOptions &options,
-    const ParseMode *mode, bool all_branches) {
+    const ParseMode *mode, bool all_branches, std::string_view stub_text) {
   try {
-    return AnalyzeWithModeImpl(text, filename, options, mode, all_branches);
+    return AnalyzeWithModeImpl(text, filename, options, mode, all_branches, stub_text);
   } catch (const std::exception &e) {
     return absl::InvalidArgumentError(absl::StrCat("slang: ", e.what()));
   }
@@ -2352,7 +2426,7 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithMode(
 
 absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImpl(
     std::string_view text, std::string_view filename, const AnalyzerOptions &options,
-    const ParseMode *mode, bool all_branches) {
+    const ParseMode *mode, bool all_branches, std::string_view stub_text) {
   std::unique_ptr<SlangAnalyzer> analyzer(new SlangAnalyzer);
   analyzer->source_manager_ = std::make_unique<slang::SourceManager>();
   auto &sm = *analyzer->source_manager_;
@@ -2378,7 +2452,7 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
   // Builder re-inserts the directives from the original text.
   std::vector<CondDirective> directives;
   analyzer->original_text_ = std::string(text);
-  std::string parse_text(text);
+  std::string parse_text(stub_text.empty() ? text : stub_text);
   if (all_branches) {
     directives = ScanConditionalDirectives(text);
     for (const auto &d : directives) {
@@ -2450,9 +2524,16 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
     // An empty expansion can also parse *wrongly* without an error, e.g.
     // "f(`M(1) + 8)" becomes "f(+8)". Re-parse with stubs whenever a stub
     // would expand to something.
+    const std::string skew_stub_text =
+        options.stubbed_macros.empty()
+            ? ClockingSkewStubText(text, unknown_macros, clocking_skew_offsets,
+                                   options.defines)
+            : std::string{};
+    const std::string_view stub_source = skew_stub_text.empty()
+                                            ? text : std::string_view(skew_stub_text);
     std::vector<std::string> stubs =
         options.stubbed_macros.empty()
-            ? StubDefinitions(text, unknown_macros, clocking_skew_offsets, false)
+            ? StubDefinitions(stub_source, unknown_macros, clocking_skew_offsets, false)
             : std::vector<std::string>{};
     const bool nonempty_stub = std::any_of(stubs.begin(), stubs.end(),
                                            [](const std::string &d) { return d.back() != ')'; });
@@ -2462,14 +2543,16 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
     if (!stubs.empty() && (other_errors || nonempty_stub)) {
       AnalyzerOptions stubbed = options;
       stubbed.stubbed_macros = stubs;
-      auto retry = AnalyzeWithMode(text, filename, stubbed, mode, all_branches);
+      auto retry = AnalyzeWithMode(text, filename, stubbed, mode, all_branches,
+                                   skew_stub_text);
       if (!retry.ok()) {
         // Try again with argument-less item macros expanding to nothing.
         std::vector<std::string> alt =
-            StubDefinitions(text, unknown_macros, clocking_skew_offsets, true);
+            StubDefinitions(stub_source, unknown_macros, clocking_skew_offsets, true);
         if (alt != stubs) {
           stubbed.stubbed_macros = std::move(alt);
-          auto retry2 = AnalyzeWithMode(text, filename, stubbed, mode, all_branches);
+          auto retry2 = AnalyzeWithMode(text, filename, stubbed, mode, all_branches,
+                                        skew_stub_text);
           if (retry2.ok()) return retry2;
         }
         // A loop body must be a statement: a stub ";" (or nothing) fails in
@@ -2486,7 +2569,8 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
           }
           if (blocks != stubs) {
             stubbed.stubbed_macros = std::move(blocks);
-            auto retry3 = AnalyzeWithMode(text, filename, stubbed, mode, all_branches);
+            auto retry3 = AnalyzeWithMode(text, filename, stubbed, mode, all_branches,
+                                          skew_stub_text);
             if (retry3.ok()) return retry3;
           }
         }

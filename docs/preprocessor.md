@@ -30,7 +30,10 @@ steps:
    **stub definitions**:
    - the arity comes from the call;
    - an unknown macro where slang expects a default clocking skew expands
-     to `#0`;
+     to `#0`. When the same unknown macro also occurs outside the skew,
+     the skew calls use a same-length alias in the parser's copy. This lets
+     each context get its own stub while the formatter emits the original
+     macro names and arguments;
    - an object-like macro, or a call in expression position, expands to the
      placeholder `__svfmt_macro__`;
    - other calls expand to nothing.
