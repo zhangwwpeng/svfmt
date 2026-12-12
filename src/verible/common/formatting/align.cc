@@ -32,6 +32,8 @@
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "slang/syntax/SyntaxKind.h"
+#include "svfmt/list-kinds.h"
 #include "verible/common/formatting/format-token.h"
 #include "verible/common/formatting/token-partition-tree.h"
 #include "verible/common/formatting/unwrapped-line.h"
@@ -100,6 +102,32 @@ static int EffectiveCellWidth(const FormatTokenRange &tokens) {
 static int EffectiveLeftBorderWidth(const FormatTokenRange &tokens) {
   if (tokens.empty()) return 0;
   return tokens.front().before.spaces_required;
+}
+
+static bool IsSingleLineNamedConnection(const TokenPartitionTree &row) {
+  const auto *origin = row.Value().Origin();
+  if (!origin || !row.Parent()) return false;
+  const auto *list = row.Parent()->Value().Origin();
+  if (!list) return false;
+  using slang::syntax::SyntaxKind;
+  using svfmt::ListKind;
+  const auto kind = static_cast<SyntaxKind>(origin->Tag().tag);
+  const auto list_kind = static_cast<ListKind>(list->Tag().tag);
+  if (!((kind == SyntaxKind::NamedPortConnection &&
+         list_kind == ListKind::HierarchicalInstance_connections) ||
+        (kind == SyntaxKind::NamedParamAssignment &&
+         list_kind == ListKind::ParameterValueAssignment_parameters))) {
+    return false;
+  }
+
+  const auto tokens = row.Value().TokensRange();
+  return tokens.size() >= 4 && tokens[0].TokenEnum() == '.' &&
+         tokens[2].TokenEnum() == '(' &&
+         std::none_of(tokens.begin() + 1, tokens.end(),
+                      [](const PreFormatToken &token) {
+                        return token.OriginalLeadingSpaces().find('\n') !=
+                               std::string_view::npos;
+                      });
 }
 
 using ColumnsTreePath = SyntaxTreePath;
@@ -702,6 +730,35 @@ struct DeferredTokenAlignment {
     return new_before_spacing - ftoken->before.spaces_required;
   }
 };
+
+static int AlignedRowWidth(
+    const UnwrappedLine &line,
+    const std::vector<DeferredTokenAlignment> &align_actions) {
+  const auto tokens = line.TokensRange();
+  int width = line.IndentationSpaces() + EffectiveCellWidth(tokens);
+  for (const auto &action : align_actions) {
+    width += action.new_before_spacing;
+    if (action.ftoken != tokens.begin()) {
+      width -= action.ftoken->LeadingSpacesLength();
+    }
+  }
+  return width;
+}
+
+static std::vector<DeferredTokenAlignment> CompactNamedConnectionSpacings(
+    const UnwrappedLine &line) {
+  const auto tokens = line.TokensRange();
+  std::vector<DeferredTokenAlignment> actions;
+  actions.reserve(tokens.size());
+  actions.emplace_back(tokens.begin(), 0);
+  for (auto token = tokens.begin() + 1; token != tokens.end(); ++token) {
+    const int spacing = token == tokens.begin() + 2
+                            ? 1
+                            : token->OriginalLeadingSpaces().size();
+    actions.emplace_back(token, spacing);
+  }
+  return actions;
+}
 
 static void ComputeAlignedRowCellSpacings(
     const VectorTree<verible::AlignedColumnConfiguration> &column_configs,
@@ -1339,6 +1396,63 @@ void AlignablePartitionGroup::Align(int column_limit,
   }
 
   const TokenPartitionRange partition_range(Range());
+  if (align_data.align_actions_2D.empty() && alignable_rows_.size() >= 2 &&
+      (policy == AlignmentPolicy::kAlign ||
+       policy == AlignmentPolicy::kInferUserIntent) &&
+      std::all_of(alignable_rows_.begin(), alignable_rows_.end(),
+                  [](const auto &row) {
+                    return IsSingleLineNamedConnection(*row);
+                  })) {
+    std::vector<size_t> candidates;
+    for (size_t index = 0; index < alignable_rows_.size(); ++index) {
+      const auto &line = alignable_rows_[index]->Value();
+      if (line.IndentationSpaces() + EffectiveCellWidth(line.TokensRange()) <=
+          column_limit) {
+        candidates.push_back(index);
+      }
+    }
+
+    while (candidates.size() >= 2) {
+      std::vector<TokenPartitionIterator> rows;
+      rows.reserve(candidates.size());
+      for (const size_t index : candidates) {
+        rows.push_back(alignable_rows_[index]);
+      }
+      align_data = CalculateAlignmentSpacings(
+          rows, alignment_cell_scanner_, std::numeric_limits<int>::max());
+
+      std::vector<size_t> fitting;
+      for (size_t index = 0; index < rows.size(); ++index) {
+        if (AlignedRowWidth(rows[index]->Value(),
+                            align_data.align_actions_2D[index]) <= column_limit) {
+          fitting.push_back(candidates[index]);
+        }
+      }
+      if (fitting.size() == candidates.size()) break;
+      candidates = std::move(fitting);
+    }
+
+    if (candidates.size() < 2) {
+      FormatUsingOriginalSpacing(partition_range);
+      return;
+    }
+    if (candidates.size() < alignable_rows_.size()) {
+      GroupAlignmentData partial_alignment;
+      auto candidate = candidates.begin();
+      auto actions = align_data.align_actions_2D.begin();
+      for (size_t index = 0; index < alignable_rows_.size(); ++index) {
+        if (candidate != candidates.end() && *candidate == index) {
+          partial_alignment.align_actions_2D.push_back(std::move(*actions++));
+          ++candidate;
+        } else {
+          partial_alignment.align_actions_2D.push_back(
+              CompactNamedConnectionSpacings(alignable_rows_[index]->Value()));
+        }
+      }
+      ApplyAlignment(partial_alignment);
+      return;
+    }
+  }
   // If enabled, try to decide automatically based on heurstics.
   if (policy == AlignmentPolicy::kInferUserIntent) {
     policy = align_data.InferUserIntendedAlignmentPolicy(partition_range);
