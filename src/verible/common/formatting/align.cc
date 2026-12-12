@@ -752,9 +752,8 @@ static std::vector<DeferredTokenAlignment> CompactNamedConnectionSpacings(
   actions.reserve(tokens.size());
   actions.emplace_back(tokens.begin(), 0);
   for (auto token = tokens.begin() + 1; token != tokens.end(); ++token) {
-    const int spacing = token == tokens.begin() + 2
-                            ? 1
-                            : token->OriginalLeadingSpaces().size();
+    const int spacing =
+        token == tokens.begin() + 2 ? 1 : token->LeadingSpacesLength();
     actions.emplace_back(token, spacing);
   }
   return actions;
