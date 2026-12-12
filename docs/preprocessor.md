@@ -29,11 +29,12 @@ steps:
 2. If the empty expansion breaks the parse, svfmt parses again with
    **stub definitions**:
    - the arity comes from the call;
-   - an unknown macro where slang expects a default clocking skew expands
-     to `#0`. When the same unknown macro also occurs outside the skew,
-     the skew calls use a same-length alias in the parser's copy. This lets
-     each context get its own stub while the formatter emits the original
-     macro names and arguments;
+   - an unknown macro in a default clocking skew or immediately after the
+     `input` or `output` direction of a clocking signal declaration can
+     expand to `#0`. When the same unknown macro occurs in multiple
+     contexts, the default and per-signal skew calls use separate same-length
+     aliases in the parser's copy. The formatter emits the original macro
+     names and arguments;
    - an object-like macro, or a call in expression position, expands to the
      placeholder `__svfmt_macro__`;
    - other calls expand to nothing.

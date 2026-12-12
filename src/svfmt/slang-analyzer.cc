@@ -44,6 +44,7 @@
 #include "slang/parsing/Token.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxTree.h"
+#include "slang/syntax/SyntaxVisitor.h"
 #include "slang/text/SourceManager.h"
 #include "slang/util/Bag.h"
 #include "slang/util/BumpAllocator.h"
@@ -1853,32 +1854,59 @@ std::optional<std::string> UnusedStubName(
   }
 }
 
-std::string ClockingSkewStubText(
-    std::string_view text, const std::vector<size_t> &usage_offsets,
-    const std::set<size_t> &clocking_skew_offsets,
-    const std::vector<std::string> &defines) {
+enum class MacroUse { kOther, kDefaultSkew, kSignalSkew };
+using ClockingSkewOffsets = std::map<size_t, MacroUse>;
+
+void CollectSignalSkewOffsets(const SyntaxNode &root, std::string_view text,
+                              slang::BufferID buffer,
+                              ClockingSkewOffsets &clocking_skew_offsets) {
+  const auto record = [&](Token direction) {
+    if (direction.location().buffer() == buffer) {
+      const size_t next =
+          NextCodeStart(text, direction.location().offset() + direction.rawText().size());
+      if (text.substr(next, 1) == "`") {
+        clocking_skew_offsets.try_emplace(next, MacroUse::kSignalSkew);
+      }
+    }
+  };
+  slang::syntax::AllSyntaxVisitor{[&](const SyntaxNode &node) {
+    if (node.kind != SyntaxKind::ClockingItem) return;
+    const auto &item = node.as<slang::syntax::ClockingItemSyntax>();
+    if (item.decls.empty() || item.decls[0]->getFirstToken().isMissing()) return;
+    const auto &direction = *item.direction;
+    if (direction.input.kind == TokenKind::InputKeyword && !direction.inputSkew) {
+      record(direction.input);
+    }
+    if (direction.output && !direction.outputSkew) record(direction.output);
+  }}.visit(root);
+}
+
+std::string ClockingSkewStubText(std::string_view text,
+                                 const std::vector<size_t> &usage_offsets,
+                                 const ClockingSkewOffsets &clocking_skew_offsets,
+                                 const std::vector<std::string> &defines) {
   if (clocking_skew_offsets.empty()) return {};
-  std::map<std::string_view, std::vector<size_t>> skew_uses;
-  std::set<std::string_view> other_names;
+  std::map<std::string_view, std::map<MacroUse, std::vector<size_t>>> uses;
   for (const size_t offset : usage_offsets) {
     const auto name = MacroNameAt(text, offset);
     if (name.empty()) continue;
-    if (clocking_skew_offsets.contains(offset)) {
-      skew_uses[name].push_back(offset);
-    } else {
-      other_names.insert(name);
-    }
+    const auto skew = clocking_skew_offsets.find(offset);
+    uses[name][skew == clocking_skew_offsets.end() ? MacroUse::kOther : skew->second]
+        .push_back(offset);
   }
   std::string stub_text;
   std::set<std::string> aliases;
-  for (const auto &[name, offsets] : skew_uses) {
-    if (!other_names.contains(name)) continue;
-    const auto alias = UnusedStubName(name.size(), text, defines, aliases);
-    if (!alias) continue;
-    aliases.insert(*alias);
-    if (stub_text.empty()) stub_text = text;
-    for (const size_t offset : offsets) {
-      stub_text.replace(offset + 1, name.size(), *alias);
+  for (const auto &[name, by_use] : uses) {
+    if (by_use.size() < 2) continue;
+    for (const auto &[use, offsets] : by_use) {
+      if (use == MacroUse::kOther) continue;
+      const auto alias = UnusedStubName(name.size(), text, defines, aliases);
+      if (!alias) continue;
+      aliases.insert(*alias);
+      if (stub_text.empty()) stub_text = text;
+      for (const size_t offset : offsets) {
+        stub_text.replace(offset + 1, name.size(), *alias);
+      }
     }
   }
   return stub_text;
@@ -1886,7 +1914,7 @@ std::string ClockingSkewStubText(
 
 std::vector<std::string> StubDefinitions(std::string_view text,
                                          const std::vector<size_t> &usage_offsets,
-                                         const std::set<size_t> &clocking_skew_offsets,
+                                         const ClockingSkewOffsets &clocking_skew_offsets,
                                          bool items_empty) {
   struct Info {
     int arity = -1;  // -1: used without parentheses
@@ -2498,13 +2526,14 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
     // Missing `include files are fine too: the formatter never needs their
     // contents (macros they define become unknown macros).
     std::vector<size_t> unknown_macros;
-    std::set<size_t> clocking_skew_offsets;
+    ClockingSkewOffsets clocking_skew_offsets;
     bool other_errors = false;
     for (const auto &diag : diagnostics) {
       if (!is_error(diag)) continue;
       if (diag.code == slang::diag::CouldNotOpenIncludeFile) continue;
       if (diag.code == slang::diag::ExpectedClockingSkew && diag.location.buffer() == buffer.id) {
-        clocking_skew_offsets.insert(NextCodeStart(parse_text, diag.location.offset()));
+        clocking_skew_offsets.emplace(NextCodeStart(parse_text, diag.location.offset()),
+                                      MacroUse::kDefaultSkew);
       }
       // An unknown macro used in the body of a macro defined in this file
       // is reported at the expansion; its text is in the `define body.
@@ -2520,6 +2549,10 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
     }
     if (other_errors && (unknown_macros.empty() || !options.stubbed_macros.empty())) {
       return absl::InvalidArgumentError(analyzer->diagnostics_);
+    }
+    if (!unknown_macros.empty() && options.stubbed_macros.empty()) {
+      CollectSignalSkewOffsets(analyzer->tree_->root(), parse_text, buffer.id,
+                               clocking_skew_offsets);
     }
     // An empty expansion can also parse *wrongly* without an error, e.g.
     // "f(`M(1) + 8)" becomes "f(+8)". Re-parse with stubs whenever a stub
