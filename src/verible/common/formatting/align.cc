@@ -1433,10 +1433,8 @@ void AlignablePartitionGroup::Align(int column_limit,
     }
 
     if (candidates.size() < 2) {
-      FormatUsingOriginalSpacing(partition_range);
-      return;
-    }
-    if (candidates.size() < alignable_rows_.size()) {
+      align_data = {};
+    } else if (candidates.size() < alignable_rows_.size()) {
       GroupAlignmentData partial_alignment;
       auto candidate = candidates.begin();
       auto actions = align_data.align_actions_2D.begin();
