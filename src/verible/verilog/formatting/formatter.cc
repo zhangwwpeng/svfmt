@@ -1296,7 +1296,7 @@ static std::optional<int> MemberBlankLineOffset(
     return std::nullopt;
   }
 
-  std::optional<int> leading_comment;
+  std::optional<int> leading_trivia;
   int newlines = 0;
   auto token = std::lower_bound(tokens.begin(), tokens.end(), start,
                                 [text](const verible::TokenInfo &token, int offset) {
@@ -1307,14 +1307,16 @@ static std::optional<int> MemberBlankLineOffset(
     if (kind == TK_SPACE) continue;
     if (kind == TK_NEWLINE) {
       if (++newlines == 2) return std::nullopt;
-    } else if (IsComment(kind)) {
-      if (newlines != 0 && !leading_comment) leading_comment = token->left(text);
+    } else if (IsComment(kind) || kind == TK_ATTRIBUTE) {
+      if (!leading_trivia && (newlines != 0 || kind == TK_ATTRIBUTE)) {
+        leading_trivia = token->left(text);
+      }
       newlines = 0;
     } else {
       return std::nullopt;
     }
   }
-  return leading_comment.value_or(end);
+  return leading_trivia.value_or(end);
 }
 
 static void FindMemberBlankLineOffsets(
