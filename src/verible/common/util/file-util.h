@@ -17,6 +17,7 @@
 #ifndef VERIBLE_COMMON_UTIL_FILE_UTIL_H_
 #define VERIBLE_COMMON_UTIL_FILE_UTIL_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -75,8 +76,15 @@ absl::Status UpwardFileSearch(std::string_view start, std::string_view filename,
 // Determines whether the given filename exists and is a regular file or pipe.
 absl::Status FileExists(const std::string &filename);
 
+struct FileIdentity {
+  uint64_t device = 0;
+  uint64_t index = 0;
+  bool operator==(const FileIdentity &) const = default;
+};
+
 // Read file "filename" and return its content as string.
-absl::StatusOr<std::string> GetContentAsString(std::string_view filename);
+absl::StatusOr<std::string> GetContentAsString(std::string_view filename,
+                                              FileIdentity *identity = nullptr);
 
 // Read file "filename" and store its content in MemBlock. Attempts to MemMap
 // first; if that fails, reads file regularly.
@@ -90,6 +98,8 @@ absl::Status SetContents(std::string_view filename, std::string_view content);
 // written. Resolves symlinks so that a symlink passed as filename is retained.
 // Rejects files with multiple hard links.
 absl::Status ReplaceContentsAtomically(std::string_view filename,
+                                       FileIdentity original_identity,
+                                       std::string_view original_content,
                                        std::string_view content);
 
 // Join directory + filename and lightly canonicalize.

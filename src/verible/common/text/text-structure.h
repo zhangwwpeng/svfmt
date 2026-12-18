@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <map>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -73,7 +74,7 @@ class TextStructureView {
   // expansion is encountered.
   using NodeExpansionMap = std::map<int, DeferredExpansion>;
 
-  explicit TextStructureView(std::string_view contents);
+  explicit TextStructureView(std::string_view contents, std::string_view filename = {});
 
   ~TextStructureView();
 
@@ -82,6 +83,7 @@ class TextStructureView {
   TextStructureView &operator=(const TextStructureView &) = delete;
 
   std::string_view Contents() const { return contents_; }
+  std::string_view Filename() const { return filename_; }
 
   const std::vector<std::string_view> &Lines() const {
     return lazy_lines_info_.Get(contents_).lines;
@@ -181,6 +183,7 @@ class TextStructureView {
   // within this structure.  Pass this (via Contents()) to TokenInfo::left() and
   // TokenInfo::right() to calculate byte offsets, useful for diagnostics.
   std::string_view contents_;
+  std::string filename_;
 
   // TODO(hzeller): These lazily generated elements are good candidates
   // for breaking out into their own abstraction.

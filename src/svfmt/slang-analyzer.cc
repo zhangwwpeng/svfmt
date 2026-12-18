@@ -176,7 +176,8 @@ struct CondDirective {
 };
 
 size_t StringEnd(std::string_view text, size_t i);
-size_t DefineEnd(std::string_view text, size_t i, bool comment_continues = false);
+size_t DefineEnd(std::string_view text, size_t i, bool comment_continues = false,
+                 bool *formatting_off = nullptr);
 size_t EscapedIdentifierEnd(std::string_view text, size_t i);
 
 // Finds conditional directives outside comments, strings and `define bodies.
@@ -2226,7 +2227,7 @@ size_t StringEnd(std::string_view text, size_t i) {
       if (j < n && text[j] == '\r' && j + 1 < n && text[j + 1] == '\n') ++j;
     } else if (text[j] == '"') {
       return j + 1;
-    } else if (text[j] == '\n') {
+    } else if (text[j] == '\n' || text[j] == '\r') {
       return j;
     }
   }
@@ -2236,7 +2237,7 @@ size_t StringEnd(std::string_view text, size_t i) {
 // End of the comment starting at `i` ("//" or "/*").
 size_t CommentEnd(std::string_view text, size_t i) {
   if (text.substr(i, 2) == "//") {
-    const size_t e = text.find('\n', i);
+    const size_t e = text.find_first_of("\r\n", i);
     return e == std::string_view::npos ? text.size() : e;
   }
   const size_t e = text.find("*/", i + 2);
@@ -2247,28 +2248,42 @@ size_t CommentEnd(std::string_view text, size_t i) {
 // continuations (LF or CRLF) and comments (a block comment may span lines).
 // With `comment_continues`, "// c \" at the end of a line continues the
 // define, as some tools read it (slang ends it there).
-size_t DefineEnd(std::string_view text, size_t i, bool comment_continues) {
+size_t DefineEnd(std::string_view text, size_t i, bool comment_continues,
+                 bool *formatting_off) {
   const size_t n = text.size();
+  int trailing_control = 0;
   while (i < n) {
     if (text.substr(i, 2) == "//" || text.substr(i, 2) == "/*") {
       const bool line_comment = text[i + 1] == '/';
+      const size_t start = i;
       i = CommentEnd(text, i);
-      if (comment_continues && line_comment && i > 0 && i < n) {
-        size_t e = i;
-        if (e > 0 && text[e - 1] == '\r') --e;
-        if (e > 0 && text[e - 1] == '\\') i += text[i] == '\n' ? 1 : 0;
+      if (comment_continues && line_comment && i < n && text[i - 1] == '\\') {
+        i += text.substr(i, 2) == "\r\n" ? 2 : 1;
+        trailing_control = 0;
+      } else if (formatting_off) {
+        const int control = FormatControl(text.substr(start, i - start));
+        if (control) trailing_control = control;
       }
-    } else if (text[i] == '"') {
+      continue;
+    }
+    if (text[i] == '\n' || text[i] == '\r') break;
+    if (text[i] != ' ' && text[i] != '\t') trailing_control = 0;
+    if (text[i] == '"') {
       i = StringEnd(text, i);
     } else if (text[i] == '\\' && i + 1 < n && (text[i + 1] == '\n' || text[i + 1] == '\r')) {
       i += text[i + 1] == '\r' && i + 2 < n && text[i + 2] == '\n' ? 3 : 2;
-    } else if (text[i] == '\n') {
-      return i;
+    } else if (text[i] == '\\' && i + 1 < n &&
+               !std::isspace(static_cast<unsigned char>(text[i + 1]))) {
+      i = EscapedIdentifierEnd(text, i);
+      if (i < n && text[i - 1] == '\\' && (text[i] == '\r' || text[i] == '\n')) {
+        i += text.substr(i, 2) == "\r\n" ? 2 : 1;
+      }
     } else {
       ++i;
     }
   }
-  return n;
+  if (formatting_off && trailing_control) *formatting_off = trailing_control > 0;
+  return i;
 }
 
 // End of the argument list of a macro call whose '(' is at `i`.
@@ -2319,7 +2334,7 @@ std::string TabsToSpaces(std::string_view text, int width) {
   size_t column = 0;  // column of the next character in `out`
   auto append = [&](std::string_view s) {
     out.append(s);
-    const size_t nl = s.rfind('\n');
+    const size_t nl = s.find_last_of("\r\n");
     column = nl == std::string_view::npos ? column + s.size() : s.size() - nl - 1;
   };
   size_t i = 0;
@@ -2356,7 +2371,7 @@ std::string TabsToSpaces(std::string_view text, int width) {
       // "`pragma" contents are free-form and printed verbatim, like a
       // "`define": both keep their tabs to the end of the directive.
       if (word == "define" || word == "pragma") {
-        end = DefineEnd(text, j, /*comment_continues=*/true);
+        end = DefineEnd(text, j, true, &off);
       } else if (!word.empty() && !IsDirectiveKeyword(word)) {
         // Whitespace and comments can separate the name from its arguments.
         size_t k = j;
@@ -2617,7 +2632,7 @@ absl::StatusOr<std::unique_ptr<SlangAnalyzer>> SlangAnalyzer::AnalyzeWithModeImp
   // slang null-terminates its buffers.
   if (!match_text.empty() && match_text.back() == '\0') match_text.remove_suffix(1);
   std::string_view contents = analyzer->original_text_;
-  analyzer->data_ = std::make_unique<verible::TextStructureView>(contents);
+  analyzer->data_ = std::make_unique<verible::TextStructureView>(contents, filename);
 
   Builder builder(*analyzer, contents, match_text, std::move(directives), buffer.id);
   auto status = builder.Build(analyzer->tree_->root(),

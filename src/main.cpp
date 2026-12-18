@@ -185,8 +185,9 @@ static bool formatOneFile(std::string_view filename,
   const auto diagnostic_filename = is_stdin ? stdin_name : filename;
 
   // Read contents into memory first.
-  const absl::StatusOr<std::string> content_or =
-      verible::file::GetContentAsString(filename);
+  verible::file::FileIdentity identity;
+  const absl::StatusOr<std::string> content_or = verible::file::GetContentAsString(
+      filename, inplace && !is_stdin && !check_changes_only ? &identity : nullptr);
   if (!content_or.ok()) {
     // Not using FileMsg(): file status already has filename attached.
     std::cerr << content_or.status().message() << std::endl;
@@ -214,11 +215,11 @@ static bool formatOneFile(std::string_view filename,
   ExecutionControl formatter_control;
   {
     // execution control flags
-    formatter_control.stream = &std::cout;  // for diagnostics only
     formatter_control.show_largest_token_partitions =
         absl::GetFlag(FLAGS_show_largest_token_partitions);
     formatter_control.show_token_partition_tree =
         absl::GetFlag(FLAGS_show_token_partition_tree);
+    formatter_control.stream = formatter_control.AnyStop() ? &std::cout : &std::cerr;
     formatter_control.show_inter_token_info =
         absl::GetFlag(FLAGS_show_inter_token_info);
     formatter_control.show_equally_optimal_wrappings =
@@ -236,9 +237,10 @@ static bool formatOneFile(std::string_view filename,
 
   const std::string &formatted_output(stream.str());
   if (!format_status.ok()) {
+    if (formatter_control.AnyStop() && absl::IsCancelled(format_status)) return true;
     // svfmt: also with stdin (where --inplace writes to stdout), but not for
     // --verify, which prints nothing.
-    if ((!inplace || is_stdin) && !check_changes_only) {
+    if ((!inplace || is_stdin) && !check_changes_only && !formatter_control.AnyStop()) {
       // Fall back to printing original content regardless of error condition.
       std::cout << *content_or;
     }
@@ -280,7 +282,8 @@ static bool formatOneFile(std::string_view filename,
       // mess with tools that look for timestamp changes (such as make).
       if (file_changed) {
         if (auto status =
-                verible::file::ReplaceContentsAtomically(filename, formatted_output);
+                verible::file::ReplaceContentsAtomically(filename, identity, *content_or,
+                                                         formatted_output);
             !status.ok()) {
           FileMsg(filename) << "error writing result " << status << std::endl;
           return false;
@@ -338,6 +341,12 @@ int main(int argc, char **argv) {
 
   // Parse LineRanges into a line set, to validate the --lines flag(s)
   LineNumberSet lines_to_format;
+  for (const auto &range : LineRanges::values) {
+    if (range.empty()) {
+      std::cerr << "--lines requires a nonempty line number or range for each entry.\n";
+      return 1;
+    }
+  }
   if (!verible::ParseInclusiveRanges(
           &lines_to_format, LineRanges::values.begin(),
           LineRanges::values.end(), &std::cerr, '-')) {

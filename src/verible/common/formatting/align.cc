@@ -104,7 +104,7 @@ static int EffectiveLeftBorderWidth(const FormatTokenRange &tokens) {
   return tokens.front().before.spaces_required;
 }
 
-static bool IsSingleLineNamedConnection(const TokenPartitionTree &row) {
+static bool CanCompactNamedConnection(const TokenPartitionTree &row) {
   const auto *origin = row.Value().Origin();
   if (!origin || !row.Parent()) return false;
   const auto *list = row.Parent()->Value().Origin();
@@ -123,10 +123,14 @@ static bool IsSingleLineNamedConnection(const TokenPartitionTree &row) {
   const auto tokens = row.Value().TokensRange();
   return tokens.size() >= 4 && tokens[0].TokenEnum() == '.' &&
          tokens[2].TokenEnum() == '(' &&
+         std::none_of(tokens.begin(), tokens.end(),
+                      [](const PreFormatToken &token) {
+                        return token.Text().find_first_of("\r\n") != std::string_view::npos;
+                      }) &&
          std::none_of(tokens.begin() + 1, tokens.end(),
                       [](const PreFormatToken &token) {
-                        return token.OriginalLeadingSpaces().find('\n') !=
-                               std::string_view::npos;
+                        return token.before.break_decision == SpacingOptions::kMustWrap ||
+                               token.before.break_decision == SpacingOptions::kPreserve;
                       });
 }
 
@@ -1400,7 +1404,7 @@ void AlignablePartitionGroup::Align(int column_limit,
        policy == AlignmentPolicy::kInferUserIntent) &&
       std::all_of(alignable_rows_.begin(), alignable_rows_.end(),
                   [](const auto &row) {
-                    return IsSingleLineNamedConnection(*row);
+                    return CanCompactNamedConnection(*row);
                   })) {
     std::vector<size_t> candidates;
     for (size_t index = 0; index < alignable_rows_.size(); ++index) {

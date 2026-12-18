@@ -38,6 +38,8 @@
 #include "slang/diagnostics/Diagnostics.h"
 #include "slang/parsing/Lexer.h"
 #include "slang/parsing/Preprocessor.h"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxVisitor.h"
 #include "slang/text/SourceManager.h"
 #include "slang/util/Bag.h"
 #include "slang/util/BumpAllocator.h"
@@ -125,6 +127,7 @@ class Formatter {
   // Ranges of text where formatter is disabled (by comment directives).
   ByteOffsetSet disabled_ranges_;
   bool line_limited_ = false;
+  bool formatting_off_at_eof_ = false;
 
   std::set<int> member_blank_line_offsets_;
 
@@ -246,16 +249,105 @@ static Status ReformatVerilog(std::string_view original_text,
 }
 
 static absl::StatusOr<std::unique_ptr<svfmt::SlangAnalyzer>> ParseWithStatus(
-    std::string_view text, std::string_view filename) {
-  return svfmt::SlangAnalyzer::Analyze(text, filename, svfmt::GlobalAnalyzerOptions());
+    std::string_view text, std::string_view filename, bool preserve_tabs = false) {
+  const auto &options = svfmt::GlobalAnalyzerOptions();
+  if (!preserve_tabs) return svfmt::SlangAnalyzer::Analyze(text, filename, options);
+  auto local = options;
+  local.tab_width = 0;
+  return svfmt::SlangAnalyzer::Analyze(text, filename, local);
 }
 
 // Lexical equivalence alone cannot protect line-sensitive macro expansions:
 // moving `__LINE__ (or a macro that expands to it) changes the program while
 // leaving the source tokens identical. Compare all macro-produced tokens with
 // the same source name and preprocessor settings on both sides.
-static std::vector<std::pair<int, std::string>> ExpandedMacroTokens(
-    std::string_view text, std::string_view filename) {
+using MacroDefinitions = std::vector<const slang::syntax::DefineDirectiveSyntax *>;
+using HeaderDirectives = std::map<size_t, std::vector<const slang::syntax::SyntaxNode *>>;
+using LineNumbers = std::vector<std::pair<bool, size_t>>;
+using MacroNames = std::set<std::string>;
+
+static LineNumbers IntrinsicLineNumbers(std::string_view text,
+                                        const MacroDefinitions &predefines,
+                                        const HeaderDirectives &headers,
+                                        bool all_macros = false);
+
+struct MacroSnapshot {
+  std::vector<std::pair<int, std::string>> tokens;
+  LineNumbers lines;
+  bool operator==(const MacroSnapshot &) const = default;
+};
+
+static void CollectBranchConditions(const slang::syntax::SyntaxNode &node,
+                                    const slang::SourceManager &manager,
+                                    MacroNames &conditions, bool &skipped_include) {
+  using namespace slang::syntax;
+  const auto has_include = [](const TokenList &tokens) {
+    return std::any_of(tokens.begin(), tokens.end(), [](const auto token) {
+      return token.kind == slang::parsing::TokenKind::Directive &&
+             token.directiveKind() == SyntaxKind::IncludeDirective;
+    });
+  };
+  if (ConditionalBranchDirectiveSyntax::isKind(node.kind)) {
+    const auto &branch = node.as<ConditionalBranchDirectiveSyntax>();
+    const auto last = branch.expr->getLastToken();
+    if (node.kind != SyntaxKind::ElsIfDirective && last && !last.isMissing()) {
+      const auto source = manager.getSourceText(last.location().buffer());
+      const size_t end = last.location().offset() + last.rawText().size();
+      const auto next = source.find_first_not_of(" \t\r\n", end);
+      if (next != std::string_view::npos && source.substr(next, 6) == "`endif" &&
+          source.substr(next + 6, 1).find_first_of(" \t\r\n") != std::string_view::npos) {
+        return;
+      }
+    }
+    AllSyntaxVisitor{[&](const SyntaxNode &expr) {
+      if (expr.kind != SyntaxKind::NamedConditionalDirectiveExpression) return;
+      const auto name = expr.as<NamedConditionalDirectiveExpressionSyntax>().name;
+      if (!name.isMissing()) conditions.emplace(name.rawText());
+    }}.visit(*branch.expr);
+    skipped_include = skipped_include || has_include(branch.disabledTokens);
+  } else if (node.kind == SyntaxKind::ElseDirective) {
+    const auto &branch = node.as<UnconditionalBranchDirectiveSyntax>();
+    skipped_include = skipped_include || has_include(branch.disabledTokens);
+  }
+}
+
+static std::string_view MacroName(std::string_view name) {
+  if (name.starts_with('`')) name.remove_prefix(1);
+  if (name.starts_with('\\')) name.remove_prefix(1);
+  while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
+    name.remove_suffix(1);
+  }
+  return name;
+}
+
+static bool HasLineSensitiveTokens(slang::SourceManager &manager, slang::BufferID id) {
+  using slang::parsing::TokenKind;
+  const auto source = manager.getSourceText(id);
+  if (source.find("`include") == std::string_view::npos &&
+      source.find("__LINE__") == std::string_view::npos &&
+      source.find("``") == std::string_view::npos) return false;
+  slang::BumpAllocator allocator;
+  slang::Diagnostics diagnostics;
+  slang::parsing::LexerOptions options;
+  options.languageVersion = slang::LanguageVersion::v1800_2023;
+  slang::parsing::Lexer lexer({source, nullptr, id}, allocator, diagnostics, manager, options);
+  for (;;) {
+    const auto token = lexer.lex();
+    if (token.kind == TokenKind::EndOfFile) return false;
+    if (token.kind == TokenKind::Directive &&
+        token.directiveKind() == slang::syntax::SyntaxKind::IncludeDirective) {
+      const auto path = lexer.lex();
+      if (path.kind != TokenKind::StringLiteral && path.kind != TokenKind::LessThan) return true;
+    }
+    if (token.kind == TokenKind::MacroPaste ||
+        ((token.kind == TokenKind::Directive || token.kind == TokenKind::Identifier) &&
+         MacroName(token.rawText()) == "__LINE__")) return true;
+  }
+}
+
+static MacroSnapshot ExpandedMacroTokens(std::string_view text, std::string_view filename,
+                                         const MacroNames &toggles, MacroNames *conditions,
+                                         bool *needs_line_fallback = nullptr) {
   slang::SourceManager source_manager;
   slang::BumpAllocator allocator;
   slang::Diagnostics diagnostics;
@@ -264,32 +356,101 @@ static std::vector<std::pair<int, std::string>> ExpandedMacroTokens(
   options.languageVersion = slang::LanguageVersion::v1800_2023;
   const auto &analyzer_options = svfmt::GlobalAnalyzerOptions();
   options.predefines = analyzer_options.defines;
+  for (const auto &name : toggles) {
+    const auto removed = std::erase_if(options.predefines, [&](const auto &definition) {
+      return std::string_view(definition).substr(0, definition.find_first_of("=(")) == name;
+    });
+    if (removed) options.undefines.push_back(name);
+    else options.predefines.push_back(name);
+  }
   for (const auto &dir : analyzer_options.include_dirs) {
     options.additionalIncludePaths.emplace_back(dir);
   }
   bag.set(options);
   slang::parsing::Preprocessor preprocessor(source_manager, allocator,
                                            diagnostics, bag);
-  preprocessor.pushSource(text, filename);
-  std::vector<std::pair<int, std::string>> tokens;
+  const auto predefines = toggles.empty() && !options.predefines.empty()
+                              ? preprocessor.getDefinedMacros()
+                              : MacroDefinitions{};
+  const auto main = source_manager.assignText(filename, text);
+  preprocessor.pushSource(main);
+  HeaderDirectives headers;
+  MacroSnapshot snapshot;
+  bool uncertain_include = false;
   for (;;) {
     const auto token = preprocessor.next();
+    for (const auto &trivia : token.trivia()) {
+      using slang::syntax::SyntaxKind;
+      const auto *node = trivia.syntax();
+      if (!node) continue;
+      if (conditions) CollectBranchConditions(*node, source_manager, *conditions, uncertain_include);
+      if (!toggles.empty() || (node->kind != SyntaxKind::DefineDirective &&
+                               node->kind != SyntaxKind::UndefDirective &&
+                               node->kind != SyntaxKind::UndefineAllDirective)) continue;
+      auto location = node->getFirstToken().location();
+      if (location.buffer() == main.id) continue;
+      while (location && location.buffer() != main.id) {
+        location = source_manager.getIncludedFrom(location.buffer());
+      }
+      if (location) headers[location.offset()].push_back(node);
+    }
     if (token.kind == slang::parsing::TokenKind::EndOfFile) break;
     if (source_manager.isMacroLoc(token.location())) {
-      tokens.emplace_back(static_cast<int>(token.kind), token.rawText());
+      snapshot.tokens.emplace_back(static_cast<int>(token.kind), token.rawText());
     }
   }
-  return tokens;
+  if (toggles.empty()) {
+    snapshot.lines = IntrinsicLineNumbers(text, predefines, headers);
+    if (needs_line_fallback && conditions && !conditions->empty()) {
+      const auto buffers = source_manager.getAllBuffers();
+      *needs_line_fallback = uncertain_include ||
+          std::any_of(buffers.begin(), buffers.end(), [&](auto id) {
+            return HasLineSensitiveTokens(source_manager, id);
+          });
+    }
+  }
+  return snapshot;
+}
+
+static bool MacroExpansionsMatch(std::string_view before, std::string_view after,
+                                 std::string_view filename) {
+  constexpr size_t kMaxConfigurations = 16;
+  std::vector<MacroNames> pending(1);
+  std::set<MacroNames> seen{{}};
+  bool truncated = false;
+  bool needs_line_fallback = false;
+  for (size_t index = 0; index < pending.size(); ++index) {
+    MacroNames conditions;
+    const auto original = ExpandedMacroTokens(before, filename, pending[index], &conditions,
+                                              index == 0 ? &needs_line_fallback : nullptr);
+    if (original != ExpandedMacroTokens(after, filename, pending[index], nullptr)) return false;
+    for (const auto &name : conditions) {
+      auto next = pending[index];
+      if (!next.insert(name).second || seen.contains(next)) continue;
+      if (pending.size() == kMaxConfigurations) {
+        truncated = true;
+        break;
+      }
+      seen.insert(next);
+      pending.push_back(std::move(next));
+    }
+  }
+  if (!truncated || !needs_line_fallback) return true;
+  return IntrinsicLineNumbers(before, {}, {}, true) ==
+         IntrinsicLineNumbers(after, {}, {}, true);
 }
 
 // Raw lexing also sees inactive branches, and keeps comments and strings
 // separate from actual macro tokens. Follow definitions visible at each use,
 // retaining alternatives when the definition depends on a conditional branch.
-static std::vector<std::pair<bool, size_t>> IntrinsicLineNumbers(std::string_view text) {
+static LineNumbers IntrinsicLineNumbers(std::string_view text,
+                                        const MacroDefinitions &predefines,
+                                        const HeaderDirectives &headers, bool all_macros) {
   using slang::parsing::TokenKind;
   using slang::parsing::TriviaKind;
   using slang::syntax::SyntaxKind;
-  if (text.find("__LINE__") == std::string_view::npos) return {};
+  if (!all_macros && predefines.empty() && headers.empty() &&
+      text.find("__LINE__") == std::string_view::npos) return {};
 
   slang::SourceManager source_manager;
   slang::BumpAllocator allocator;
@@ -299,17 +460,34 @@ static std::vector<std::pair<bool, size_t>> IntrinsicLineNumbers(std::string_vie
   options.languageVersion = slang::LanguageVersion::v1800_2023;
   slang::parsing::Lexer lexer(buffer, allocator, diagnostics, source_manager, options);
 
-  auto macro_name = [](std::string_view name) {
-    if (name.starts_with('`')) name.remove_prefix(1);
-    if (name.starts_with('\\')) name.remove_prefix(1);
-    while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
-      name.remove_suffix(1);
-    }
-    return name;
-  };
   std::map<std::string_view, std::set<std::string_view>> dependencies;
   std::set<std::string_view> sensitive{"__LINE__"};
   bool definitions_changed = false;
+  auto add_definition = [&](const slang::syntax::DefineDirectiveSyntax &def, bool replace) {
+    auto &refs = dependencies[MacroName(def.name.rawText())];
+    if (replace) refs.clear();
+    const auto collect = [&](const auto &tokens) {
+      for (const auto token : tokens) {
+        if (token.kind == TokenKind::Directive &&
+            token.directiveKind() == SyntaxKind::MacroUsage) {
+          refs.insert(MacroName(token.rawText()));
+        }
+      }
+    };
+    collect(def.body);
+    if (def.formalArguments) {
+      for (const auto *arg : def.formalArguments->args) {
+        if (arg->defaultValue) collect(arg->defaultValue->tokens);
+      }
+    }
+    definitions_changed = true;
+  };
+  auto reset_definitions = [&] {
+    dependencies.clear();
+    for (const auto *def : predefines) add_definition(*def, true);
+    definitions_changed = true;
+  };
+  reset_definitions();
   auto is_sensitive = [&](std::string_view name) {
     if (definitions_changed) {
       std::map<std::string_view, std::vector<std::string_view>> dependents;
@@ -332,6 +510,7 @@ static std::vector<std::pair<bool, size_t>> IntrinsicLineNumbers(std::string_vie
   };
   std::vector<std::pair<bool, size_t>> lines;
   std::vector<size_t> conditional_resets;
+  std::set<std::string_view> integer_constants;
   std::string_view definition;
   bool expect_name = false;
   bool expect_undef = false;
@@ -363,7 +542,8 @@ static std::vector<std::pair<bool, size_t>> IntrinsicLineNumbers(std::string_vie
                     token.rawText().ends_with('\\'));
     if (expect_name) {
       escaped_name = token.rawText().starts_with('\\');
-      definition = macro_name(token.rawText());
+      definition = MacroName(token.rawText());
+      integer_constants.erase(definition);
       if (conditional_depth == 0 && dependencies.erase(definition) != 0) {
         definitions_changed = true;
       }
@@ -372,11 +552,18 @@ static std::vector<std::pair<bool, size_t>> IntrinsicLineNumbers(std::string_vie
       continue;
     }
     if (expect_undef) {
-      if (dependencies.erase(macro_name(token.rawText())) != 0) {
+      if (dependencies.erase(MacroName(token.rawText())) != 0) {
         definitions_changed = true;
       }
       expect_undef = false;
       continue;
+    }
+    if (all_macros && !definition.empty()) {
+      if (after_name && conditional_depth == 0 && token.kind == TokenKind::IntegerLiteral) {
+        integer_constants.insert(definition);
+      } else {
+        integer_constants.erase(definition);
+      }
     }
     if (after_name) {
       after_name = false;
@@ -395,9 +582,9 @@ static std::vector<std::pair<bool, size_t>> IntrinsicLineNumbers(std::string_vie
     if (token.kind != TokenKind::Directive) continue;
     const auto kind = token.directiveKind();
     if (kind == SyntaxKind::MacroUsage) {
-      const auto name = macro_name(token.rawText());
+      const auto name = MacroName(token.rawText());
       if (definition.empty()) {
-        if (is_sensitive(name)) {
+        if ((all_macros && !integer_constants.contains(name)) || is_sensitive(name)) {
           // Include only conditional resets that could affect a sensitive use.
           for (const auto reset : conditional_resets) lines.emplace_back(true, reset);
           conditional_resets.clear();
@@ -413,14 +600,33 @@ static std::vector<std::pair<bool, size_t>> IntrinsicLineNumbers(std::string_vie
           expect_name = true;
           break;
         case SyntaxKind::UndefDirective:
+          integer_constants.clear();
           expect_undef = conditional_depth == 0;
           break;
         case SyntaxKind::UndefineAllDirective:
-          if (conditional_depth == 0 && !dependencies.empty()) {
-            dependencies.clear();
-            definitions_changed = true;
+          integer_constants.clear();
+          if (conditional_depth == 0) reset_definitions();
+          break;
+        case SyntaxKind::IncludeDirective: {
+          integer_constants.clear();
+          const auto header = headers.find(token.location().offset());
+          if (header == headers.end()) break;
+          for (const auto *node : header->second) {
+            if (node->kind == SyntaxKind::DefineDirective) {
+              add_definition(node->as<slang::syntax::DefineDirectiveSyntax>(),
+                             conditional_depth == 0);
+            } else if (conditional_depth == 0) {
+              if (node->kind == SyntaxKind::UndefineAllDirective) {
+                reset_definitions();
+              } else {
+                const auto name = node->as<slang::syntax::UndefDirectiveSyntax>().name;
+                dependencies.erase(MacroName(name.rawText()));
+                definitions_changed = true;
+              }
+            }
           }
           break;
+        }
         case SyntaxKind::IfDefDirective:
         case SyntaxKind::IfNDefDirective:
           ++conditional_depth;
@@ -431,7 +637,10 @@ static std::vector<std::pair<bool, size_t>> IntrinsicLineNumbers(std::string_vie
         case SyntaxKind::LineDirective: {
           const size_t line = source_manager.getLineNumber(token.location());
           const auto number = lexer.lex();
-          if (number.kind != TokenKind::IntegerLiteral) break;
+          if (number.kind != TokenKind::IntegerLiteral) {
+            conditional_resets.push_back(base_number + line - base_line - 1);
+            break;
+          }
           const auto value = number.intValue().as<size_t>();
           if (!value) break;
           if (conditional_depth == 0) {
@@ -691,7 +900,8 @@ std::optional<std::string> FormatPlain(std::string_view text, std::string_view f
   control.stream = &sink;
   control.verify_convergence = false;
   std::string formatted;
-  if (!FormatVerilog(analyzer->get()->Data(), filename, style, &formatted, {}, control).ok()) {
+  if (!FormatParsedVerilog(analyzer->get()->Data(), filename, style, &formatted, {},
+                           control, true).ok()) {
     return std::nullopt;
   }
   return formatted;
@@ -809,12 +1019,36 @@ static Status FormatParsedVerilog(
   return format_status;
 }
 
+static Status FormatVerified(const verible::TextStructureView &structure,
+                             std::string_view original_text, std::string_view filename,
+                             const FormatStyle &style, std::string *output,
+                             const LineNumberSet &lines, const ExecutionControl &control) {
+  if (auto status = FormatParsedVerilog(structure, filename, style, output, lines, control, true);
+      !status.ok()) return status;
+  const std::string_view formatted_text = *output;
+  if (original_text == formatted_text) return absl::OkStatus();
+  if (const auto difference = svfmt::LexicalDifference(original_text, formatted_text)) {
+    return absl::DataLossError(absl::StrCat(
+        "Formatted output is lexically different from the input.    "
+        "Please file a bug.  Details:\n",
+        *difference));
+  }
+  if (original_text.find('`') != std::string_view::npos &&
+      !MacroExpansionsMatch(original_text, formatted_text, filename)) {
+    return absl::DataLossError("Formatting changes a macro expansion or `__LINE__ location.");
+  }
+  return absl::OkStatus();
+}
+
 Status FormatVerilog(const verible::TextStructureView &text_structure,
                      std::string_view filename, const FormatStyle &style,
                      std::string *formatted_text, const LineNumberSet &lines,
                      const ExecutionControl &control) {
-  return FormatParsedVerilog(text_structure, filename, style, formatted_text,
-                             lines, control, true);
+  std::string candidate;
+  auto status = FormatVerified(text_structure, text_structure.Contents(), filename,
+                               style, &candidate, lines, control);
+  if (status.ok()) *formatted_text = std::move(candidate);
+  return status;
 }
 
 Status FormatVerilog(std::string_view text, std::string_view filename,
@@ -830,38 +1064,20 @@ Status FormatVerilog(std::string_view text, std::string_view filename,
     prepared = PreformatDisabledBranches(text, filename, style);
     text = prepared;
   }
-  const auto analyzer = ParseWithStatus(text, filename);
+  const auto analyzer = ParseWithStatus(text, filename, !lines.empty());
   if (!analyzer.ok()) return analyzer.status();
 
   const verible::TextStructureView &text_structure = analyzer->get()->Data();
   std::string formatted_text;
-  Status format_status = FormatVerilog(text_structure, filename, style,
-                                       &formatted_text, lines, control);
+  Status format_status = FormatVerified(text_structure, original_text, filename, style,
+                                        &formatted_text, lines, control);
   // Commit formatted text to the output stream independent of status.
   if (has_bom && (format_status.ok() || !formatted_text.empty())) {
     formatted_stream << verible::kUtf8Bom;
   }
   formatted_stream << formatted_text;
   if (!format_status.ok()) return format_status;
-
-  // svfmt: the checks above compare the output with the parsed (and possibly
-  // pre-formatted) text. Compare it with the original input too, with a raw
-  // lexer that also covers inactive `ifdef branches and the line ends of
-  // `define / `pragma.
-  if (const auto difference = svfmt::LexicalDifference(original_text, formatted_text)) {
-    return absl::DataLossError(absl::StrCat(
-        "Formatted output is lexically different from the input.    "
-        "Please file a bug.  Details:\n",
-        *difference));
-  }
-  if (original_text.find('`') != std::string_view::npos &&
-      original_text != formatted_text) {
-    if (IntrinsicLineNumbers(original_text) != IntrinsicLineNumbers(formatted_text) ||
-        ExpandedMacroTokens(original_text, filename) !=
-            ExpandedMacroTokens(formatted_text, filename)) {
-      return absl::DataLossError("Formatting changes a macro expansion or `__LINE__ location.");
-    }
-  }
+  if (!formatted_stream) return absl::DataLossError("Failed to write formatted output.");
 
   // When formatting whole-file (no --lines are specified), ensure that
   // the formatting transformation is convergent after one iteration.
@@ -889,50 +1105,29 @@ absl::Status FormatVerilogRange(const verible::TextStructureView &structure,
   if (line_range.min < 1 || !line_range.valid()) {
     return absl::InvalidArgumentError("Formatting requires a valid 1-based line range.");
   }
-  const auto &text_lines = structure.Lines();
+  const auto original = structure.Contents();
+  const auto &offsets = structure.GetLineColumnMap().GetBeginningOfLineOffsets();
   const size_t first_line = line_range.min - 1;
-  if (line_range.empty() || first_line >= text_lines.size()) {
+  if (line_range.empty() || first_line >= offsets.size() ||
+      static_cast<size_t>(offsets[first_line]) == original.size()) {
     formatted_text->clear();
     return absl::OkStatus();
   }
 
-  Formatter fmt(structure, style);
-  fmt.SelectLines({line_range});
-
-  // Format code.
-  Status format_status = fmt.Format(control);
-  if (!format_status.ok()) return format_status;
-
-  // In any diagnostic mode, proceed no further.
-  if (control.AnyStop()) {
-    return absl::CancelledError("Halting for diagnostic operation.");
+  std::string formatted;
+  const auto filename = structure.Filename();
+  if (auto status = FormatVerilog(structure, filename, style, &formatted, {line_range}, control);
+      !status.ok()) {
+    return status;
   }
-
-  std::ostringstream output_buffer;
-  fmt.Emit(false, output_buffer);
-  *formatted_text = output_buffer.str();
-
-  // The range-format can output a spurious newline in the beginning (#1150).
-  // Whitespace handling needs some rework in the formatter, and it is not
-  // trivial in the current state to fix at the source.
-  // However, we can easily see the effects and mitigate it here: if we see a
-  // newline at the beginning of the formatted range, but no newline at the
-  // beginning of the original range, erase it in the formatted output.
-  // TODO(hzeller): This can go when whitespace handling is revisited.
-  //                (Emit(), FormatWhitespaceWithDisabledByteRanges())
-  const auto original_first_line = text_lines[first_line];
-  if (!original_first_line.empty() && original_first_line.front() != '\r') {
-    if (formatted_text->starts_with("\r\n")) {
-      formatted_text->erase(0, 2);
-    } else if (formatted_text->starts_with('\n')) {
-      formatted_text->erase(0, 1);
-    }
+  const size_t end_line = line_range.max - 1;
+  const auto prefix = original.substr(0, offsets[first_line]);
+  const auto suffix = original.substr(end_line < offsets.size() ? offsets[end_line] : original.size());
+  if (formatted.size() < prefix.size() + suffix.size() ||
+      !formatted.starts_with(prefix) || !formatted.ends_with(suffix)) {
+    return absl::DataLossError("Formatting changed text outside the selected lines.");
   }
-
-  // We don't have verification tests here as we only have a subset of code
-  // so it would be more tricky. Since this output is used in interactive
-  // settings such as editors, this is less of an issue.
-
+  formatted_text->assign(formatted, prefix.size(), formatted.size() - prefix.size() - suffix.size());
   return absl::OkStatus();
 }
 
@@ -942,10 +1137,14 @@ absl::Status FormatVerilogRange(std::string_view full_content,
                                 std::string *formatted_text,
                                 const verible::Interval<int> &line_range,
                                 const ExecutionControl &control) {
-  const auto analyzer = ParseWithStatus(full_content, filename);
+  const auto analyzer = ParseWithStatus(full_content, filename, true);
   if (!analyzer.ok()) return analyzer.status();
-  return FormatVerilogRange(analyzer->get()->Data(), style, formatted_text,
-                            line_range, control);
+  const bool keep_bom = line_range.min == 1 && !line_range.empty() &&
+                        full_content.starts_with(verible::kUtf8Bom);
+  auto status = FormatVerilogRange(analyzer->get()->Data(), style, formatted_text,
+                                   line_range, control);
+  if (status.ok() && keep_bom) formatted_text->insert(0, verible::kUtf8Bom);
+  return status;
 }
 
 static verible::Interval<int> DisableByteOffsetRange(
@@ -1612,7 +1811,8 @@ Status Formatter::Format(const ExecutionControl &control) {
                                   &unwrapper_data.preformatted_tokens);
 
     // Determine ranges of disabling the formatter, based on comment controls.
-    disabled_ranges_.Union(DisableFormattingRanges(full_text, token_stream));
+    disabled_ranges_.Union(DisableFormattingRanges(full_text, token_stream,
+                                                  &formatting_off_at_eof_));
 
     // Find disabled formatting ranges for specific syntax tree node types.
     // These are typically temporary workarounds for sections that users
@@ -1652,7 +1852,8 @@ Status Formatter::Format(const ExecutionControl &control) {
     if (const auto *root = verible::MaybeNode(text_structure_.SyntaxTree().get())) {
       FindMemberBlankLineOffsets(*root, token_stream, full_text, disabled_ranges_,
                                  &member_blank_line_offsets_);
-      if (!member_blank_line_offsets_.empty() && !IntrinsicLineNumbers(full_text).empty()) {
+      if (!member_blank_line_offsets_.empty() &&
+          !IntrinsicLineNumbers(full_text, {}, {}).empty()) {
         member_blank_line_offsets_.clear();
       }
     }
@@ -1967,7 +2168,7 @@ Status Formatter::Format(const ExecutionControl &control) {
   // When layout joins tokens into one excerpt, Emit() no longer handles the
   // whitespace between them. Keep any such gap that overlaps a disabled
   // line, including the newline before a selected line.
-  if (line_limited_) {
+  if (!disabled_ranges_.empty()) {
     const ByteOffsetSet &disabled_ranges = disabled_ranges_;
     for (auto &line : formatted_lines_) {
       auto &tokens = line.MutableTokens();
@@ -2237,7 +2438,7 @@ void Formatter::Emit(bool include_disabled, std::ostream &stream) const {
 
   // Handle trailing spaces after last token.
   const std::string_view trailing_whitespace(full_text.substr(position));
-  if (line_limited_ && trailing_whitespace.empty() && position > 0 &&
+  if ((line_limited_ || formatting_off_at_eof_) && trailing_whitespace.empty() && position > 0 &&
       disabled_ranges_.Contains(position - 1)) {
     return;
   }

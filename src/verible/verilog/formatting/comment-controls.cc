@@ -43,7 +43,8 @@ using verible::ByteOffsetSet;
 using verible::EscapeString;
 
 ByteOffsetSet DisableFormattingRanges(std::string_view text,
-                                      const verible::TokenSequence &tokens) {
+                                      const verible::TokenSequence &tokens,
+                                      bool *formatting_off_at_eof) {
   static constexpr std::string_view kTrigger = "verilog_format:";
   static const auto kDelimiters = absl::ByAnyChar(" \t");
   static constexpr int kNullOffset = -1;
@@ -95,6 +96,7 @@ ByteOffsetSet DisableFormattingRanges(std::string_view text,
     }
   }
   // If the disabling interval remains open, close it (to end-of-buffer).
+  if (formatting_off_at_eof) *formatting_off_at_eof = begin_disable_offset != kNullOffset;
   int text_length = static_cast<int>(text.length());
   if (begin_disable_offset != kNullOffset &&
       begin_disable_offset <= text_length) {

@@ -21,7 +21,8 @@ flags are the same as `verible-verilog-format`'s.
   printed unchanged.
 - Corpus `../sv_test` (26,522 files, 01-09) with the default flags and with
   the nvim alignment flags: 0 semantic_change / not_idempotent / crash /
-  timeout.
+  timeout (re-run 2026-12-17 after the macro false-rejection and alignment
+  fixes; reports under `build/review-final/`).
 - `--try_wrap_long_lines` (off by default): 15 known not_idempotent files and
   1 timeout, all safe rejections (see
   [docs/handoff.md](docs/handoff.md) item 1).

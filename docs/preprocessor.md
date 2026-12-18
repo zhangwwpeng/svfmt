@@ -63,6 +63,38 @@ Verible formats every branch. svfmt does the same with a two-step strategy:
    svfmt uses normal preprocessing. Inactive branches then become one
    verbatim `TK_SVFMT_DISABLED_TEXT` token each.
 
+## Macro safety across configurations
+
+Before emitting changed text, svfmt compares macro expansions under the
+requested defines and include paths. It also tracks references to
+`` `__LINE__ `` through local definitions, command-line definitions and
+loaded headers, including uses in inactive branches.
+
+When slang encounters conditional directives, svfmt checks alternative
+combinations of the condition names even if the current configuration
+contains no visible reference to `` `__LINE__ ``. A different configuration
+can select another header through a macro or expand a macro argument
+into a directive.
+Each run can reveal further conditions in nested branches and headers.
+The check compares the input and output under the same settings for up to
+16 configurations, including the original. Empty `ifdef` and `ifndef`
+blocks containing only whitespace can be skipped to conserve this budget.
+
+If combinations remain, svfmt checks for skipped or macro-selected includes,
+token pasting and exact `__LINE__` identifiers in the original source and
+loaded headers. If it finds any of these, it compares the logical line
+numbers of macro calls in the main file. The fallback exempts unconditional
+single-integer definitions until a redefinition, an `undef` or an include
+could change their value. When a `` `line `` number comes
+from a macro, the fallback checks the position of the directive as well.
+This can reject safe edits. The check cannot infer definitions from missing
+headers or enumerate arbitrary macro values.
+
+`FormatVerilogRange` checks the full file with the selected lines formatted
+before returning replacement text. The replacement includes any protected
+text inside the selection. If verification fails, the caller receives an
+error and the output string stays unchanged.
+
 ## Excerpt parse modes
 
 As in Verible, `// verilog_syntax: parse-as-module-body` (also `class-body`,

@@ -29,7 +29,8 @@ namespace formatter {
 // Returns a representation of byte offsets where true (membership) means
 // formatting is disabled.
 verible::ByteOffsetSet DisableFormattingRanges(
-    std::string_view text, const verible::TokenSequence &tokens);
+    std::string_view text, const verible::TokenSequence &tokens,
+    bool *formatting_off_at_eof = nullptr);
 
 // TODO(fangism): Move these next functions into common/formatting.
 // Same with the above types.

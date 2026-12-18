@@ -45,8 +45,8 @@
 
 namespace verible {
 
-TextStructureView::TextStructureView(std::string_view contents)
-    : contents_(contents) {
+TextStructureView::TextStructureView(std::string_view contents, std::string_view filename)
+    : contents_(contents), filename_(filename) {
   // more than sufficient memory as number-of-tokens <= bytes-in-file,
   // push_back() should never re-alloc because size <= initial capacity.
   tokens_.reserve(contents.length());

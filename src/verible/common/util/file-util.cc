@@ -47,6 +47,10 @@
 #include <unistd.h>
 #else
 #include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -161,7 +165,24 @@ absl::Status FileExists(const std::string &filename) {
       absl::StrCat(filename, ": not a regular file."));
 }
 
-absl::StatusOr<std::string> GetContentAsString(std::string_view filename) {
+static bool ReadIdentity(FILE *stream, FileIdentity *identity) {
+#ifdef _WIN32
+  BY_HANDLE_FILE_INFORMATION info;
+  const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream)));
+  if (!GetFileInformationByHandle(handle, &info)) return false;
+  identity->device = info.dwVolumeSerialNumber;
+  identity->index = (uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow;
+#else
+  struct stat info;
+  if (fstat(fileno(stream), &info) != 0) return false;
+  identity->device = info.st_dev;
+  identity->index = info.st_ino;
+#endif
+  return true;
+}
+
+absl::StatusOr<std::string> GetContentAsString(std::string_view filename,
+                                              FileIdentity *identity) {
   std::string content;
   FILE *stream = nullptr;
   const bool use_stdin = IsStdin(filename);
@@ -182,6 +203,10 @@ absl::StatusOr<std::string> GetContentAsString(std::string_view filename) {
   }
   if (!stream) {
     return CreateErrorStatusFromErrno(filename, "can't read");
+  }
+  if (identity && !ReadIdentity(stream, identity)) {
+    if (!use_stdin) fclose(stream);
+    return absl::UnknownError(absl::StrCat(filename, ": can't identify file"));
   }
   char buffer[4096];
   bool failed = false;
@@ -304,6 +329,8 @@ static bool CopyExtendedAttributes(const char *source, const char *destination) 
 #endif
 
 absl::Status ReplaceContentsAtomically(std::string_view filename,
+                                       FileIdentity original_identity,
+                                       std::string_view original_content,
                                        std::string_view content) {
   std::error_code error;
   // fopen("wb") follows symlinks. Preserve that behavior while replacing the
@@ -390,7 +417,29 @@ absl::Status ReplaceContentsAtomically(std::string_view filename,
     return status;
   }
 #endif
-  if (!error) fs::rename(temporary, target, error);
+  if (!error) {
+    FileIdentity current_identity;
+    const auto current = GetContentAsString(target.string(), &current_identity);
+    bool unchanged = current.ok() && current_identity == original_identity &&
+                     *current == original_content &&
+                     fs::canonical(std::string(filename), error) == target;
+#ifdef _WIN32
+    unchanged = unchanged && fs::hard_link_count(target, error) == 1;
+#else
+    struct stat latest;
+    unchanged = unchanged && stat(target.c_str(), &latest) == 0 &&
+                latest.st_nlink == 1 && latest.st_dev == original_identity.device &&
+                latest.st_ino == original_identity.index &&
+                static_cast<uintmax_t>(latest.st_size) == original_content.size();
+#endif
+    if (!unchanged) {
+      std::error_code ignored;
+      fs::remove(temporary, ignored);
+      if (!current.ok()) return current.status();
+      return absl::AbortedError(absl::StrCat(filename, ": file changed during formatting"));
+    }
+    fs::rename(temporary, target, error);
+  }
   if (error) {
     const auto status = CreateErrorStatusFromErr(filename, error, "can't replace file");
     std::error_code ignored;

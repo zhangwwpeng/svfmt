@@ -67,7 +67,7 @@ Other options:
 | Flag | Meaning |
 | --- | --- |
 | `--inplace` | replace each changed file atomically. Files with multiple hard links are rejected. |
-| `--lines=N-M,...` | format only these line ranges |
+| `--lines=N-M,...` | format only the specified 1-based lines or inclusive ranges. Empty entries are rejected. Omit the flag to format the entire file. |
 | `--stdin_name` | file name to use in diagnostics when reading `-` |
 | `--verify` | exit non-zero if the file would change (check mode) |
 | `--verify_convergence` | also check that formatting is idempotent (default: true) |

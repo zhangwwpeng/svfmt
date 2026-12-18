@@ -19,13 +19,190 @@ def format_stdin(source, *flags):
                           input=source, capture_output=True, timeout=10)
 
 
+wrapping = ("--try_wrap_long_lines", "--column_limit=25")
+diagnostics = (*wrapping, "--show_equally_optimal_wrappings")
+assignment = b"assign y = " + b" + ".join([b"aaaa"] * 12) + b";\n"
+source = b"module m;\n" + assignment + b"endmodule\n"
+normal = format_stdin(source, *wrapping)
+result = format_stdin(source, *diagnostics)
+assert normal.returncode == result.returncode == 0 and normal.stdout == result.stdout
+assert b"equally good solutions" in result.stderr, result
+result = format_stdin(normal.stdout, *diagnostics, "--verify")
+assert result.returncode == 0 and not result.stdout, result
+assert b"equally good solutions" in result.stderr, result
+
+inactive = (b"module m;wire a;\n`ifdef ENABLE\n"
+            b"localparam int N=`HERE;\n`endif\nendmodule\n")
+result = format_stdin(inactive, "--define=HERE=`__LINE__")
+assert result.returncode == 1 and result.stdout == inactive, result
+assert b"changes a macro expansion" in result.stderr, result
+
+pasted = b"`define GET(x) `__``x\n" + inactive.replace(b"`HERE", b"`GET(LINE__)")
+many_flags = b"".join(f"`ifdef FLAG{index}\n".encode() for index in range(6))
+for source, flags in (
+    (pasted, ()),
+    (pasted.replace(b"`ifdef ENABLE", b"`ifndef ENABLE"), ("--define=ENABLE",)),
+    (pasted.replace(b"`ifdef ENABLE", b"`ifdef OUTER\n`ifdef ENABLE")
+           .replace(b"`endif", b"`endif\n`endif"), ()),
+    (pasted.replace(b"`ifdef ENABLE", b"`ifdef (ENABLE && OTHER)"), ()),
+    (pasted.replace(b"`ifdef ENABLE\n", many_flags).replace(b"`endif\n", b"`endif\n" * 6), ()),
+):
+    result = format_stdin(source, *flags)
+    assert result.returncode == 1 and result.stdout == source, result
+    assert b"changes a macro expansion" in result.stderr, result
+
+stable = pasted.replace(b";wire a;", b";\nwire a;")
+result = format_stdin(stable)
+assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+
+logical_reset = (b"`define NUM 100\n`define GET(x) `__``x\nmodule m;wire a;\n"
+                 b'`line `NUM "test.sv" 0\nwire\nb;\n`ifdef (A && B && C && D && E)\n'
+                 b"localparam int N=`GET(LINE__);\n`endif\nendmodule\n")
+result = format_stdin(logical_reset)
+assert result.returncode == 1 and result.stdout == logical_reset, result
+assert b"changes a macro expansion" in result.stderr, result
+
+switches = b"".join(f"`ifdef FLAG{index}\n`endif\n".encode() for index in range(5))
+connection = b".d({" + b"a" * 77 + b",\nb})"
+for head, tail in ((b"foo u (", b");"), (b"foo #(", b") u ();")):
+    source = (b"module m;\n" + head + b"\n.long_port(x),\n" + connection +
+              b",\n.y(y)\n" + tail + b"\nendmodule\n")
+    result = format_stdin(source)
+    assert result.returncode == 0 and b", b})" in result.stdout, result
+    assert format_stdin(result.stdout).stdout == result.stdout, result
+
+constants = b"module m;wire a;\nlocalparam int N=`ONE;\nendmodule\n"
+active_switches = b"".join(f"`ifdef FLAG{index}\nwire w{index};\n`endif\n".encode()
+                           for index in range(5))
+source = (b"`define ONE 1\n`define JOIN(x,y) x``y\n" +
+          constants.replace(b"wire a;\n", b"wire a;\n" + active_switches))
+result = format_stdin(source)
+assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+for undef in (b"", b"`undef ONE\n"):
+    source = (b"`define GET(x) `__``x\n`define ONE 1\n`ifdef (A && B && C && D && E)\n" +
+              undef + b"`define ONE `GET(LINE__)\n`endif\n" + constants)
+    result = format_stdin(source)
+    assert result.returncode == 1 and result.stdout == source, result
+    assert b"changes a macro expansion" in result.stderr, result
+for name in (b"MY__LINE__COUNT", b"__LINE__VALUE", b"ONE"):
+    source = (b"`define " + name + b" 1\n" + switches +
+              b"module m;wire a;\nlocalparam int N=`" + name + b";\nendmodule\n")
+    result = format_stdin(source)
+    assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+
+for gap in (b"\t", b"\t  ", b"  \t"):
+    protected = b"/* verilog_format: off */" + gap + b"wire    a;\t\n/* verilog_format: on */"
+    source = b"module m;\n" + protected + b"wire c;\nendmodule\n"
+    for flags in ((), ("--lines=1-4",)):
+        result = format_stdin(source, *flags)
+        assert result.returncode == 0 and protected in result.stdout, result
+        assert result.stdout != source, result
+
+for newline in (b"\n", b"\r\n", b"\r"):
+    for directive in (b"`define A 1", b"`pragma foo", b'`define A \\ab"c',
+                      b"`define A \\foo//bar"):
+        for marker in (b"// verilog_format: off", b"/* verilog_format: off */"):
+            protected = newline.join((b"\twire    a;", b"endmodule"))
+            source = newline.join((b"module m;", directive + b" " + marker, protected))
+            result = format_stdin(source)
+            assert result.returncode == 0 and result.stdout.endswith(protected), result
+            assert result.stdout != source, result
+
+for ending in (b"", b"  ", b"\n", b"\r\n"):
+    source = b"// verilog_format: off\nmodule   m;endmodule" + ending
+    for flags in ((), ("--lines=1-2",)):
+        result = format_stdin(source, *flags)
+        assert result.returncode == 0 and result.stdout == source, result
+        result = format_stdin(source, "--verify", *flags)
+        assert result.returncode == 0 and not result.stdout, result
+
+for condition in (b"ENABLE", b"(A && B && C && D && E)"):
+    source = (b"`define GET(x) `x\n" + inactive.replace(b"ENABLE", condition)
+              .replace(b"`HERE", b"`GET(__LINE__)"))
+    result = format_stdin(source)
+    assert result.returncode == 1 and result.stdout == source, result
+    assert b"changes a macro expansion" in result.stderr, result
+
+for marker in (b"// ``", b"/* `__LINE__ */", b'localparam string msg = "``";'):
+    source = (b"`define ONE 1\n" + switches + b"module m;wire a;\n" + marker +
+              b"\nlocalparam int N=`ONE;\nendmodule\n")
+    result = format_stdin(source)
+    assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
+    (root / "empty.svh").write_bytes(b"")
+    source = (b'`define ONE 1\n`ifdef FLAG0\n`include "empty.svh"\n`endif\n' +
+              switches + constants)
+    result = format_stdin(source, f"--incdir={root}")
+    assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+    (root / "line.svh").write_bytes(b"`define LINE `__LINE__\n")
+    (root / "const.svh").write_bytes(b"`define LINE 0\n")
+    for condition in (b"ENABLE", b"(A && B && C && D && E)"):
+        for directive, flags in ((b"`ifdef", ()), (b"`ifndef", ("--define=ENABLE",))):
+            source = (directive + b" " + condition + b'\n`define HDR "line.svh"\n'
+                      b'`else\n`define HDR "const.svh"\n`endif\n`include `HDR\n'
+                      b"module m;wire a;\nlocalparam int N=`LINE;\nendmodule\n")
+            result = format_stdin(source, f"--incdir={root}", *flags)
+            assert result.returncode == 1 and result.stdout == source, result
+            assert b"changes a macro expansion" in result.stderr, result
+            stable = source.replace(b";wire a;", b";\nwire a;")
+            result = format_stdin(stable, f"--incdir={root}", *flags)
+            assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+    (root / "conditional.svh").write_bytes(
+        b"`ifdef ENABLE\n`define HERE `__LINE__\n`else\n`define HERE 0\n`endif\n")
+    for source in (
+        inactive.replace(b"`ifdef ENABLE", b'`ifdef ENABLE\n`include "line.svh"')
+                .replace(b"`HERE", b"`LINE"),
+        inactive.replace(b"`ifdef ENABLE", b'`ifdef ENABLE\n`else\n`include "line.svh"')
+                .replace(b"`HERE", b"`LINE").replace(b"`ifdef", b"`ifndef"),
+        b'`include "conditional.svh"\nmodule m;wire a;\nlocalparam int N=`HERE;\nendmodule\n',
+    ):
+        result = format_stdin(source, f"--incdir={root}")
+        assert result.returncode == 1 and result.stdout == source, result
+        assert b"changes a macro expansion" in result.stderr, result
+    (root / "alias.svh").write_bytes(b'`include "line.svh"\n`define HERE `LINE\n')
+    source = b'`include "alias.svh"\n' + inactive
+    result = format_stdin(source, f"--stdin_name={root / 'sample.sv'}")
+    assert result.returncode == 1 and result.stdout == source, result
+    assert b"changes a macro expansion" in result.stderr, result
+    source = b'`include "alias.svh"\n`undef HERE\n`define HERE 1\n' + inactive
+    result = format_stdin(source, f"--incdir={root}")
+    assert result.returncode == 0 and result.stdout != source, result
+    (root / "default.svh").write_bytes(b"`define HERE(x=`__LINE__) x\n")
+    source = b'`include "default.svh"\n' + inactive.replace(b"`HERE", b"`HERE()")
+    result = format_stdin(source, f"--incdir={root}")
+    assert result.returncode == 1 and result.stdout == source, result
+    assert b"changes a macro expansion" in result.stderr, result
+
+    concurrent = root / "concurrent.sv"
+    initial = b"module m;\n" + assignment * 400 + b"endmodule\n"
+    for replace in (False, True):
+        concurrent.write_bytes(initial)
+        with subprocess.Popen([formatter, "--inplace", *diagnostics, concurrent],
+                              stderr=subprocess.PIPE) as process:
+            assert b"equally good solutions" in process.stderr.readline()
+            if replace:
+                replacement = root / "replacement.sv"
+                replacement.write_bytes(initial)
+                replacement.replace(concurrent)
+            else:
+                concurrent.write_bytes(initial.replace(b"module m;", b"module n;"))
+            saved = concurrent.read_bytes()
+            _, errors = process.communicate(timeout=15)
+            assert process.returncode == 1 and b"file changed" in errors, errors[-500:]
+            assert concurrent.read_bytes() == saved
+            assert not list(root.glob(".svfmt-*"))
+
     target = root / "target.sv"
     link = root / "link.sv"
     original = b"module m;wire a;endmodule\n"
     expected = b"module m;\n  wire a;\nendmodule\n"
     target.write_bytes(original)
+    for flags in (("--lines=",), ("--lines=,",), ("--lines=1", "--lines=")):
+        result = subprocess.run([formatter, "--inplace", *flags, target], capture_output=True)
+        assert result.returncode == 1 and b"--lines" in result.stderr, result
+        assert target.read_bytes() == original, result
     target.chmod(0o640)
     link.symlink_to(target)
 
@@ -150,6 +327,13 @@ assert result.returncode == 0 and result.stdout == b"", result
 result = format_stdin(b"\xef\xbb\xbfmodule m;wire a;endmodule\n", "--dump_cst")
 assert result.returncode == 0 and result.stdout.startswith(b"CompilationUnit"), result
 
+for flag, prefix in (("--show_token_partition_tree", b"Full token partition tree:"),
+                     ("--show_largest_token_partitions=1", b"Showing the 1 largest")):
+    source = b"module m;wire a;endmodule\n"
+    result = format_stdin(source, flag)
+    assert result.returncode == 0 and result.stdout.startswith(prefix), result
+    assert source not in result.stdout and not result.stderr, result
+
 for flag in ("--dump_cst", "--show_token_partition_tree",
              "--show_largest_token_partitions=1"):
     result = format_stdin(b"module m;wire a;endmodule\n", "--verify", flag)
@@ -157,10 +341,14 @@ for flag in ("--dump_cst", "--show_token_partition_tree",
     assert result.stdout == b"", result
 
 source = b"module m;\nwire  a;\nendmodule"
-for invalid in ("2147483647", "1-2147483647", "1-2-3", "0"):
+for invalid in ("2147483647", "1-2147483647", "1-2-3", "0", "", ",", "1,", ",2", "1,,2"):
     result = format_stdin(source, "--lines=" + invalid)
     assert result.returncode == 1 and b"--lines" in result.stderr, result
     assert result.stdout == b"", result
+
+for flags in (("--lines=1,2",), ("--lines=1", "--lines=2")):
+    result = format_stdin(source, *flags)
+    assert result.returncode == 0 and result.stdout == b"module m;\n  wire a;\nendmodule", result
 
 source = b"module m(input logic a, output logic b);\nendmodule\n"
 for flag in ("--indentation_spaces", "--wrap_spaces"):
