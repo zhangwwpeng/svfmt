@@ -1,0 +1,43 @@
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # No third-party actions: clone straight from this Gitea instance and
+      # authenticate with the job token (kept out of the URL and argv).
+      - name: Checkout
+        env:
+          SERVER: ${{ gitea.server_url }}
+          REPOSITORY: ${{ gitea.repository }}
+          REVISION: ${{ gitea.sha }}
+          TOKEN: ${{ gitea.token }}
+        run: |
+          set -eu
+          rm -rf src
+          git init -q src
+          git -C src remote add origin "${SERVER%/}/${REPOSITORY}.git"
+          if [ -n "$TOKEN" ]; then
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+            GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'oauth2:%s' "$TOKEN" | base64 | tr -d '\n')"
+            export GIT_CONFIG_VALUE_0
+          fi
+          unset TOKEN
+          GIT_TERMINAL_PROMPT=0 git -C src fetch --depth 1 origin "$REVISION"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$REVISION"
+      - name: Submodules
+        working-directory: src
+        run: git submodule update --init --recursive
+      - name: Build
+        working-directory: src
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+      - name: Test
+        working-directory: src
+        run: ctest --test-dir build --output-on-failure
