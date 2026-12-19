@@ -21,6 +21,21 @@ int main() {
       return 1;
     }
   }
+  // The branches share a semicolon, so parsing both at once fails and
+  // the inactive declaration (including its internal tab) stays verbatim.
+  const std::string prefix = "module m;\n`ifdef OFF\nwire\ta\n`else\nwire c\n`endif\n;\n";
+  const std::string inactive = prefix + "wire b;\nendmodule\n";
+  std::ostringstream selected;
+  const auto selected_status = verilog::formatter::FormatVerilog(
+      inactive, "range.sv", {}, selected, {{8, 9}});
+  std::string replacement;
+  const auto range_status = FormatVerilogRange(inactive, "range.sv", {}, &replacement, {8, 9});
+  if (!selected_status.ok() || !range_status.ok() || replacement != "  wire b;\n" ||
+      selected.str() != prefix + "  wire b;\nendmodule\n") {
+    std::cerr << "Inactive branch tab broke range formatting: " << selected_status
+              << " / " << range_status << '\n' << selected.str() << replacement;
+    return 1;
+  }
   std::ostream failed(nullptr);
   const auto write_status = verilog::formatter::FormatVerilog(source, "range.sv", {}, failed);
   if (write_status.ok()) {

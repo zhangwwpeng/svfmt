@@ -80,15 +80,52 @@ The check compares the input and output under the same settings for up to
 16 configurations, including the original. Empty `ifdef` and `ifndef`
 blocks containing only whitespace can be skipped to conserve this budget.
 
-If combinations remain, svfmt checks for skipped or macro-selected includes,
-token pasting and exact `__LINE__` identifiers in the original source and
-loaded headers. If it finds any of these, it compares the logical line
-numbers of macro calls in the main file. The fallback exempts unconditional
-single-integer definitions until a redefinition, an `undef` or an include
-could change their value. When a `` `line `` number comes
-from a macro, the fallback checks the position of the directive as well.
-This can reject safe edits. The check cannot infer definitions from missing
-headers or enumerate arbitrary macro values.
+If combinations remain, svfmt scans the main file and headers seen in any
+checked configuration. Skipped or macro-selected includes, token pasting
+and exact `__LINE__` identifiers trigger a comparison of logical macro call
+lines in the main file. A macro-supplied `` `line `` number also makes the
+directive's position significant.
+
+Normally, an unconditional single-integer definition is exempt until a
+redefinition, an undef or an include could change it. An ordinary paste
+such as ``` x``y ``` with numeric arguments keeps that exemption unless
+one of the following conditions holds anywhere in the scanned files.
+In each case svfmt checks every macro call because an expansion could
+produce an include that redefines the integer.
+
+- A paste touches a directive or a lone backtick, as in ``` `inc``x ```.
+- A backtick-prefixed formal occurs together with a bare `include` token
+  or any paste. This includes formals of macros defined in defaults.
+- A macro argument or parameter default contains a backtick token
+  (including a nested definition or paste) or the word `include`.
+  For example, `` `JOIN(`inc, lude) `` can produce `` `include ``.
+  The scan records this risk even inside `{...}`, `(...)`, `[...]` or
+  `'{...}`. A comma or closing delimiter before a later parameter
+  reference does not undo it.
+
+Conditions can combine across macros and files. A bare `include` outside
+arguments and defaults does not by itself cancel the exemption. Comments
+and string literals are ignored.
+
+There is a narrow exception for a nested definition directly at the
+top level of a default or a bare `include` argument inside a macro body.
+If these are the only argument risks, there is no paste or other reason
+to check every call, and the main file calls only unconditional integer
+macros, those integers remain exempt.
+
+This rule applies only when the 16-configuration search is truncated.
+It can reject a safe line change even if a risky default is never used.
+For example, a default containing a definition inside braces makes the
+line of a later integer macro significant. Indentation changes that
+preserve call lines and argument text can still pass.
+
+When this fallback runs, or when a truncated search encounters macro
+stringification, svfmt also compares the exact text inside parenthesized
+macro calls in the main file, including nested expressions and whitespace.
+An unexplored header could turn an object-like macro into a stringifying
+one, making `a+b` and `a + b` observably different on the same line.
+This conservative check can reject safe edits. It cannot infer the
+contents of missing headers or verify every possible macro expansion.
 
 `FormatVerilogRange` checks the full file with the selected lines formatted
 before returning replacement text. The replacement includes any protected

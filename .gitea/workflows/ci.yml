@@ -8,6 +8,42 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      - name: Check build and test dependencies
+        run: |
+          set -eu
+          rm -rf .ci-cmake
+          check_cmake() {
+            # slang requires CMake 3.28.
+            cmake --version | python3 -c '
+          import sys
+          version = sys.stdin.readline().split()[2]
+          sys.exit(tuple(map(int, version.split(".")[:2])) < (3, 28))
+          '
+          }
+          check_tools() {
+            for tool in git cmake ctest ninja python3 c++; do
+              command -v "$tool" >/dev/null || return 1
+            done
+            check_cmake || return 1
+            printf '%s\n' '#include <span>' 'static_assert(__cplusplus >= 202002L);' |
+              c++ -std=c++20 -x c++ -fsyntax-only -
+          }
+          if ! check_tools; then
+            set --
+            if [ "$(id -u)" != 0 ]; then set -- sudo -n; fi
+            "$@" env DEBIAN_FRONTEND=noninteractive apt-get update
+            "$@" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates git cmake ninja-build g++ python3
+            # Older Ubuntu archives ship CMake 3.22. Use an isolated wheel
+            # from the runner's configured Python package index in that case.
+            if ! check_cmake; then
+              "$@" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-venv
+              python3 -m venv .ci-cmake
+              .ci-cmake/bin/python -m pip install --only-binary=:all: cmake==3.28.4
+              export PATH="$PWD/.ci-cmake/bin:$PATH"
+            fi
+            check_tools || { echo "Need Git, CMake >= 3.28, Ninja, C++20 and Python 3" >&2; exit 1; }
+          fi
       # No third-party actions: clone straight from this Gitea instance and
       # authenticate with the job token (kept out of the URL and argv).
       - name: Checkout
@@ -15,29 +51,60 @@ jobs:
           SERVER: ${{ gitea.server_url }}
           REPOSITORY: ${{ gitea.repository }}
           REVISION: ${{ gitea.sha }}
+          EVENT: ${{ gitea.event_name }}
+          REF: ${{ gitea.ref }}
           TOKEN: ${{ gitea.token }}
         run: |
           set -eu
           rm -rf src
           git init -q src
-          git -C src remote add origin "${SERVER%/}/${REPOSITORY}.git"
+          git -C src remote add -- origin "${SERVER%/}/${REPOSITORY}.git"
           if [ -n "$TOKEN" ]; then
             export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
             GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'oauth2:%s' "$TOKEN" | base64 | tr -d '\n')"
             export GIT_CONFIG_VALUE_0
           fi
           unset TOKEN
-          GIT_TERMINAL_PROMPT=0 git -C src fetch --depth 1 origin "$REVISION"
-          git -C src checkout --detach FETCH_HEAD
+          export GIT_TERMINAL_PROMPT=0
+          if ! git -C src fetch --depth 1 -- origin "$REVISION"; then
+            test "$EVENT" = pull_request
+            # check-ref-format does not accept --. Require a full ref first.
+            case "$REF" in refs/*) ;; *) exit 1 ;; esac
+            git check-ref-format "$REF"
+            git -C src fetch --depth 1 -- origin "$REF"
+          fi
+          git -C src checkout --detach FETCH_HEAD --
           test "$(git -C src rev-parse HEAD)" = "$REVISION"
       - name: Submodules
         working-directory: src
-        run: git submodule update --init --recursive
+        run: git submodule update --init --recursive --depth 1
       - name: Build
         working-directory: src
         run: |
+          set -eu
+          if [ -d "$PWD/../.ci-cmake/bin" ]; then
+            export PATH="$PWD/../.ci-cmake/bin:$PATH"
+          fi
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(nproc)"
       - name: Test
         working-directory: src
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          set -eu
+          if [ -d "$PWD/../.ci-cmake/bin" ]; then
+            export PATH="$PWD/../.ci-cmake/bin:$PATH"
+          fi
+          ctest --test-dir build --show-only=json-v1 > build/tests.json
+          python3 - <<'PYTHON'
+          import json
+          with open("build/tests.json") as f:
+              tests = json.load(f)["tests"]
+          required = {"format_range", "format_inputs", "preproc_diff", "mutation", "cli_regression"}
+          enabled = {test["name"] for test in tests if not any(
+              prop["name"] == "DISABLED" and prop["value"]
+              for prop in test.get("properties", []))}
+          missing = required - enabled
+          if missing:
+              raise SystemExit("Missing or disabled tests: " + ", ".join(sorted(missing)))
+          PYTHON
+          ctest --test-dir build --no-tests=error --output-on-failure

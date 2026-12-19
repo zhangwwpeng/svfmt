@@ -37,8 +37,10 @@
 #include "absl/strings/str_split.h"
 #include "slang/diagnostics/Diagnostics.h"
 #include "slang/parsing/Lexer.h"
+#include "slang/parsing/LexerFacts.h"
 #include "slang/parsing/Preprocessor.h"
 #include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxFacts.h"
 #include "slang/syntax/SyntaxVisitor.h"
 #include "slang/text/SourceManager.h"
 #include "slang/util/Bag.h"
@@ -149,10 +151,19 @@ static std::string WithoutLineIndents(std::string_view text) {
   return out;
 }
 
+static absl::StatusOr<std::unique_ptr<svfmt::SlangAnalyzer>> ParseWithStatus(
+    std::string_view text, std::string_view filename, bool preserve_tabs = false) {
+  const auto &options = svfmt::GlobalAnalyzerOptions();
+  if (!preserve_tabs) return svfmt::SlangAnalyzer::Analyze(text, filename, options);
+  auto local = options;
+  local.tab_width = 0;
+  return svfmt::SlangAnalyzer::Analyze(text, filename, local);
+}
+
 // Not declared in any header, but also used in formatter_test
 extern Status VerifyFormatting(const verible::TextStructureView &text_structure,
                                std::string_view formatted_output,
-                               std::string_view filename) {
+                               std::string_view filename, bool preserve_tabs) {
   // Verify that the formatted output creates the same lexical
   // stream (filtered) as the original.  If any tokens were lost, fall back to
   // printing the original source unformatted.
@@ -161,8 +172,7 @@ extern Status VerifyFormatting(const verible::TextStructureView &text_structure,
   // expression subtrees.
   // svfmt: re-parse with slang, then compare the non-whitespace token
   // sequences of input and output (Verible's FormatEquivalent).
-  const auto reanalyzer =
-      svfmt::SlangAnalyzer::Analyze(formatted_output, filename, svfmt::GlobalAnalyzerOptions());
+  const auto reanalyzer = ParseWithStatus(formatted_output, filename, preserve_tabs);
   if (!reanalyzer.ok()) {
     return absl::DataLossError(
         absl::StrCat("Error lex/parsing-ing formatted output.  "
@@ -248,15 +258,6 @@ static Status ReformatVerilog(std::string_view original_text,
                                       convergence_control);
 }
 
-static absl::StatusOr<std::unique_ptr<svfmt::SlangAnalyzer>> ParseWithStatus(
-    std::string_view text, std::string_view filename, bool preserve_tabs = false) {
-  const auto &options = svfmt::GlobalAnalyzerOptions();
-  if (!preserve_tabs) return svfmt::SlangAnalyzer::Analyze(text, filename, options);
-  auto local = options;
-  local.tab_width = 0;
-  return svfmt::SlangAnalyzer::Analyze(text, filename, local);
-}
-
 // Lexical equivalence alone cannot protect line-sensitive macro expansions:
 // moving `__LINE__ (or a macro that expands to it) changes the program while
 // leaving the source tokens identical. Compare all macro-produced tokens with
@@ -266,10 +267,13 @@ using HeaderDirectives = std::map<size_t, std::vector<const slang::syntax::Synta
 using LineNumbers = std::vector<std::pair<bool, size_t>>;
 using MacroNames = std::set<std::string>;
 
+enum class LineCheck { Sensitive, NonConstant, All };
+
 static LineNumbers IntrinsicLineNumbers(std::string_view text,
                                         const MacroDefinitions &predefines,
                                         const HeaderDirectives &headers,
-                                        bool all_macros = false);
+                                        LineCheck check = LineCheck::Sensitive,
+                                        std::vector<std::string_view> *arguments = nullptr);
 
 struct MacroSnapshot {
   std::vector<std::pair<int, std::string>> tokens;
@@ -320,34 +324,181 @@ static std::string_view MacroName(std::string_view name) {
   return name;
 }
 
-static bool HasLineSensitiveTokens(slang::SourceManager &manager, slang::BufferID id) {
+// Both raw scans must agree on where a continued macro definition ends.
+static bool StartsLogicalLine(const slang::parsing::Token &token, bool &continuation) {
   using slang::parsing::TokenKind;
+  using slang::parsing::TriviaKind;
+  bool starts_line = false;
+  for (const auto &trivia : token.trivia()) {
+    if (trivia.kind == TriviaKind::EndOfLine && !continuation) starts_line = true;
+    // Slang also recognizes a trailing backslash in a macro line comment.
+    continuation = trivia.kind == TriviaKind::LineComment && trivia.getRawText().ends_with('\\');
+  }
+  continuation = token.kind == TokenKind::LineContinuation ||
+                 (token.kind == TokenKind::Identifier && token.rawText().ends_with('\\'));
+  return starts_line;
+}
+
+static void AdvanceDelimiterStack(std::vector<slang::parsing::TokenKind> &delims,
+                                  slang::parsing::TokenKind kind) {
+  if (!delims.empty() && kind == delims.back()) {
+    delims.pop_back();
+    return;
+  }
+  const auto close_kind = slang::syntax::SyntaxFacts::getDelimCloseKind(kind);
+  if (close_kind != slang::parsing::TokenKind::Unknown) delims.push_back(close_kind);
+}
+
+// A definition and its use can be in different buffers or configurations.
+struct MacroRisks {
+  bool line_sensitive = false;
+  bool paste = false;
+  bool directive_paste = false;
+  bool directive_parameter = false;
+  bool risky_argument = false;
+  bool definition_only_argument = false;
+  bool include_word = false;
+  bool stringify = false;
+
+  LineCheck line_check() const {
+    if (directive_paste || risky_argument || (directive_parameter && (include_word || paste)) ||
+        (paste && definition_only_argument)) {
+      return LineCheck::All;
+    }
+    return line_sensitive || paste ? LineCheck::NonConstant : LineCheck::Sensitive;
+  }
+};
+
+static void UpdateLineCheck(slang::SourceManager &manager, slang::BufferID id,
+                            MacroRisks &risks) {
+  using slang::parsing::TokenKind;
+  using slang::syntax::SyntaxKind;
   const auto source = manager.getSourceText(id);
-  if (source.find("`include") == std::string_view::npos &&
-      source.find("__LINE__") == std::string_view::npos &&
-      source.find("``") == std::string_view::npos) return false;
+  if (source.find('`') == std::string_view::npos &&
+      source.find("include") == std::string_view::npos &&
+      source.find("__LINE__") == std::string_view::npos) return;
   slang::BumpAllocator allocator;
   slang::Diagnostics diagnostics;
   slang::parsing::LexerOptions options;
   options.languageVersion = slang::LanguageVersion::v1800_2023;
   slang::parsing::Lexer lexer({source, nullptr, id}, allocator, diagnostics, manager, options);
-  for (;;) {
-    const auto token = lexer.lex();
-    if (token.kind == TokenKind::EndOfFile) return false;
-    if (token.kind == TokenKind::Directive &&
-        token.directiveKind() == slang::syntax::SyntaxKind::IncludeDirective) {
-      const auto path = lexer.lex();
-      if (path.kind != TokenKind::StringLiteral && path.kind != TokenKind::LessThan) return true;
+  struct Definition {
+    size_t enclosing_depth;
+    std::set<std::string_view> formals;
+    bool expect_name = true;
+    bool after_name = false;
+    bool escaped_name = false;
+    bool expect_formal = false;
+    bool in_formals = false;
+  };
+  std::vector<Definition> definitions;
+  std::vector<TokenKind> formal_delims;
+  std::vector<TokenKind> arg_delims;
+  bool continuation = false, after_macro = false;
+  bool previous_directive = false, previous_paste = false, after_include = false;
+  for (auto token = lexer.lex(); token.kind != TokenKind::EndOfFile; token = lexer.lex()) {
+    const bool directive = token.kind == TokenKind::Directive;
+    const bool directive_or_backtick =
+        directive || (token.kind == TokenKind::Unknown && token.rawText() == "`");
+    const bool paste = token.kind == TokenKind::MacroPaste;
+    if ((paste && previous_directive) || (directive_or_backtick && previous_paste)) {
+      // `inc``x can synthesize an include. Ordinary x``y keeps the integer exemption.
+      risks.directive_paste = true;
+      return;
     }
-    if (token.kind == TokenKind::MacroPaste ||
-        ((token.kind == TokenKind::Directive || token.kind == TokenKind::Identifier) &&
-         MacroName(token.rawText()) == "__LINE__")) return true;
+    previous_directive = directive_or_backtick;
+    previous_paste = paste;
+    risks.paste |= paste;
+    risks.stringify |= token.kind == TokenKind::MacroQuote ||
+                       token.kind == TokenKind::MacroTripleQuote;
+    if (after_include && token.kind != TokenKind::StringLiteral &&
+        token.kind != TokenKind::LessThan) {
+      risks.line_sensitive = true;
+    }
+    after_include = directive && token.directiveKind() == SyntaxKind::IncludeDirective;
+    const auto name = MacroName(token.rawText());
+    const bool include_word = token.kind == TokenKind::IncludeKeyword ||
+                              (token.kind == TokenKind::Identifier && name == "include");
+    risks.include_word |= include_word;
+    if ((directive || token.kind == TokenKind::Identifier) && name == "__LINE__") {
+      risks.line_sensitive = true;
+    }
+
+    if (StartsLogicalLine(token, continuation) && formal_delims.empty()) {
+      definitions.clear();
+    }
+    // Record the risk before a comma or closing delimiter can discard an
+    // inner definition. No later formal-name match is required.
+    const size_t depth = formal_delims.size();
+    const bool define = directive && token.directiveKind() == SyntaxKind::DefineDirective;
+    const bool formal_name = depth != 0 && !definitions.empty() &&
+                             definitions.back().expect_formal;
+    if ((!arg_delims.empty() || depth != 0) &&
+        (token.rawText().starts_with('`') || (include_word && !formal_name))) {
+      // A flat nested definition or a bare include argument in an unused
+      // replacement list cannot affect a file that only calls integers.
+      if ((define && depth == 1 && arg_delims.empty()) ||
+          (include_word && depth == 0 && !definitions.empty())) {
+        risks.definition_only_argument = true;
+      } else {
+        risks.risky_argument = true;
+        return;
+      }
+    }
+    if (!arg_delims.empty()) {
+      AdvanceDelimiterStack(arg_delims, token.kind);
+    } else if (after_macro && token.kind == TokenKind::OpenParenthesis) {
+      arg_delims.push_back(TokenKind::CloseParenthesis);
+    }
+    after_macro = directive && token.directiveKind() == SyntaxKind::MacroUsage;
+
+    // A definition supplied as a default ends at the enclosing separator.
+    // Process that separator in the parent so its next formal is collected.
+    if (depth != 0 && (token.kind == TokenKind::Comma || token.kind == formal_delims.back())) {
+      while (!definitions.empty() && definitions.back().enclosing_depth == depth) {
+        definitions.pop_back();
+      }
+    }
+    if (define) {
+      definitions.push_back(Definition{depth, {}});
+      continue;
+    }
+    if (definitions.empty()) continue;
+    if (directive && std::any_of(definitions.begin(), definitions.end(),
+                                 [&](const Definition &def) { return def.formals.contains(name); })) {
+      risks.directive_parameter = true;
+    }
+    auto &def = definitions.back();
+    if (def.expect_name) {
+      def.escaped_name = token.rawText().starts_with('\\');
+      def.expect_name = false;
+      def.after_name = true;
+    } else if (def.after_name) {
+      def.after_name = false;
+      const auto trivia = token.trivia();
+      if (token.kind == TokenKind::OpenParenthesis &&
+          (trivia.empty() ||
+           (def.escaped_name && trivia.size() == 1 && trivia[0].getRawText() == " "))) {
+        formal_delims.push_back(TokenKind::CloseParenthesis);
+        def.in_formals = def.expect_formal = true;
+        continue;
+      }
+    } else if (def.in_formals && depth == def.enclosing_depth + 1) {
+      if (def.expect_formal &&
+          (token.kind == TokenKind::Identifier ||
+           slang::parsing::LexerFacts::isKeyword(token.kind))) {
+        def.formals.insert(name);
+      }
+      def.expect_formal = token.kind == TokenKind::Comma;
+      if (token.kind == TokenKind::CloseParenthesis) def.in_formals = false;
+    }
+    if (depth != 0) AdvanceDelimiterStack(formal_delims, token.kind);
   }
 }
 
 static MacroSnapshot ExpandedMacroTokens(std::string_view text, std::string_view filename,
                                          const MacroNames &toggles, MacroNames *conditions,
-                                         bool *needs_line_fallback = nullptr) {
+                                         MacroRisks *fallback = nullptr) {
   slang::SourceManager source_manager;
   slang::BumpAllocator allocator;
   slang::Diagnostics diagnostics;
@@ -401,12 +552,14 @@ static MacroSnapshot ExpandedMacroTokens(std::string_view text, std::string_view
   }
   if (toggles.empty()) {
     snapshot.lines = IntrinsicLineNumbers(text, predefines, headers);
-    if (needs_line_fallback && conditions && !conditions->empty()) {
-      const auto buffers = source_manager.getAllBuffers();
-      *needs_line_fallback = uncertain_include ||
-          std::any_of(buffers.begin(), buffers.end(), [&](auto id) {
-            return HasLineSensitiveTokens(source_manager, id);
-          });
+  }
+  // Later configurations can expose additional headers and skipped branches.
+  if (fallback && fallback->line_check() != LineCheck::All && conditions && !conditions->empty()) {
+    fallback->line_sensitive |= uncertain_include;
+    for (const auto id : source_manager.getAllBuffers()) {
+      if (!toggles.empty() && id == main.id) continue;  // Already lexed the same source.
+      UpdateLineCheck(source_manager, id, *fallback);
+      if (fallback->line_check() == LineCheck::All) break;
     }
   }
   return snapshot;
@@ -418,11 +571,11 @@ static bool MacroExpansionsMatch(std::string_view before, std::string_view after
   std::vector<MacroNames> pending(1);
   std::set<MacroNames> seen{{}};
   bool truncated = false;
-  bool needs_line_fallback = false;
+  MacroRisks risks;
   for (size_t index = 0; index < pending.size(); ++index) {
     MacroNames conditions;
     const auto original = ExpandedMacroTokens(before, filename, pending[index], &conditions,
-                                              index == 0 ? &needs_line_fallback : nullptr);
+                                              &risks);
     if (original != ExpandedMacroTokens(after, filename, pending[index], nullptr)) return false;
     for (const auto &name : conditions) {
       auto next = pending[index];
@@ -435,9 +588,17 @@ static bool MacroExpansionsMatch(std::string_view before, std::string_view after
       pending.push_back(std::move(next));
     }
   }
-  if (!truncated || !needs_line_fallback) return true;
-  return IntrinsicLineNumbers(before, {}, {}, true) ==
-         IntrinsicLineNumbers(after, {}, {}, true);
+  if (!truncated) return true;
+  auto fallback = risks.line_check();
+  if (fallback != LineCheck::All && risks.definition_only_argument &&
+      !IntrinsicLineNumbers(before, {}, {}, LineCheck::NonConstant).empty()) {
+    fallback = LineCheck::All;
+  }
+  if (fallback == LineCheck::Sensitive && !risks.stringify) return true;
+  std::vector<std::string_view> before_args, after_args;
+  return IntrinsicLineNumbers(before, {}, {}, fallback, &before_args) ==
+             IntrinsicLineNumbers(after, {}, {}, fallback, &after_args) &&
+         before_args == after_args;
 }
 
 // Raw lexing also sees inactive branches, and keeps comments and strings
@@ -445,11 +606,11 @@ static bool MacroExpansionsMatch(std::string_view before, std::string_view after
 // retaining alternatives when the definition depends on a conditional branch.
 static LineNumbers IntrinsicLineNumbers(std::string_view text,
                                         const MacroDefinitions &predefines,
-                                        const HeaderDirectives &headers, bool all_macros) {
+                                        const HeaderDirectives &headers, LineCheck check,
+                                        std::vector<std::string_view> *arguments) {
   using slang::parsing::TokenKind;
-  using slang::parsing::TriviaKind;
   using slang::syntax::SyntaxKind;
-  if (!all_macros && predefines.empty() && headers.empty() &&
+  if (!arguments && check == LineCheck::Sensitive && predefines.empty() && headers.empty() &&
       text.find("__LINE__") == std::string_view::npos) return {};
 
   slang::SourceManager source_manager;
@@ -521,25 +682,33 @@ static LineNumbers IntrinsicLineNumbers(std::string_view text,
   int conditional_depth = 0;
   size_t base_line = 0;
   size_t base_number = 1;
+  bool after_macro = false;
+  size_t argument_start = 0;
+  std::vector<TokenKind> argument_delims;
 
   for (auto token = lexer.lex(); token.kind != TokenKind::EndOfFile;
        token = lexer.lex()) {
-    for (const auto& trivia : token.trivia()) {
-      if (trivia.kind == TriviaKind::EndOfLine) {
-        if (!continuation && formal_depth == 0) {
-          definition = {};
-          expect_name = after_name = expect_undef = false;
+    // An unexplored definition can stringify an argument even when the
+    // current definition is object-like. Preserve the entire outer list,
+    // tracking (), [], {}, and '{} like slang's macro parser.
+    if (arguments) {
+      if (!argument_delims.empty()) {
+        AdvanceDelimiterStack(argument_delims, token.kind);
+        if (argument_delims.empty()) {
+          const size_t end = token.location().offset() + token.rawText().size();
+          arguments->push_back(text.substr(argument_start, end - argument_start));
         }
-        continuation = false;
-      } else {
-        // Slang also recognizes a trailing backslash in a macro line comment.
-        continuation = trivia.kind == TriviaKind::LineComment &&
-                       trivia.getRawText().ends_with('\\');
+      } else if (after_macro && token.kind == TokenKind::OpenParenthesis) {
+        argument_start = token.location().offset();
+        argument_delims.push_back(TokenKind::CloseParenthesis);
       }
+      after_macro = token.kind == TokenKind::Directive &&
+                    token.directiveKind() == SyntaxKind::MacroUsage;
     }
-    continuation = token.kind == TokenKind::LineContinuation ||
-                   (token.kind == TokenKind::Identifier &&
-                    token.rawText().ends_with('\\'));
+    if (StartsLogicalLine(token, continuation) && formal_depth == 0) {
+      definition = {};
+      expect_name = after_name = expect_undef = false;
+    }
     if (expect_name) {
       escaped_name = token.rawText().starts_with('\\');
       definition = MacroName(token.rawText());
@@ -558,7 +727,7 @@ static LineNumbers IntrinsicLineNumbers(std::string_view text,
       expect_undef = false;
       continue;
     }
-    if (all_macros && !definition.empty()) {
+    if (check == LineCheck::NonConstant && !definition.empty()) {
       if (after_name && conditional_depth == 0 && token.kind == TokenKind::IntegerLiteral) {
         integer_constants.insert(definition);
       } else {
@@ -584,7 +753,8 @@ static LineNumbers IntrinsicLineNumbers(std::string_view text,
     if (kind == SyntaxKind::MacroUsage) {
       const auto name = MacroName(token.rawText());
       if (definition.empty()) {
-        if ((all_macros && !integer_constants.contains(name)) || is_sensitive(name)) {
+        if ((check != LineCheck::Sensitive && !integer_constants.contains(name)) ||
+            is_sensitive(name)) {
           // Include only conditional resets that could affect a sensitive use.
           for (const auto reset : conditional_resets) lines.emplace_back(true, reset);
           conditional_resets.clear();
@@ -658,6 +828,7 @@ static LineNumbers IntrinsicLineNumbers(std::string_view text,
     }
   }
 
+  if (!argument_delims.empty()) arguments->push_back(text.substr(argument_start));
   return lines;
 }
 
@@ -1011,7 +1182,7 @@ static Status FormatParsedVerilog(
 
   // For now, unconditionally verify.
   if (Status verify_status =
-          VerifyFormatting(text_structure, *formatted_text, filename);
+          VerifyFormatting(text_structure, *formatted_text, filename, !lines.empty());
       !verify_status.ok()) {
     return verify_status;
   }

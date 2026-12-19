@@ -78,6 +78,16 @@ source = (b"`define ONE 1\n`define JOIN(x,y) x``y\n" +
           constants.replace(b"wire a;\n", b"wire a;\n" + active_switches))
 result = format_stdin(source)
 assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+# Keep the numeric paste on its original line while ONE moves down.
+source = source.replace(b"module m;wire a;", b"module m;\nlocalparam int J=`JOIN(1, 2);wire a;")
+result = format_stdin(source)
+assert result.returncode == 0 and b"\n  wire a;" in result.stdout, result
+# INNER's y must not leak into OUTER's body, even with a bare include token.
+source = (b"`define ONE 1\n`define y 0\n`define OUTER(d=`define INNER(y) y) `y\n"
+          b"`define KEY(x) x\n`define VALUE `KEY(include)\n" +
+          constants.replace(b"wire a;\n", b"wire a;\n" + active_switches))
+result = format_stdin(source)
+assert result.returncode == 0 and b"  wire a;" in result.stdout, result
 for undef in (b"", b"`undef ONE\n"):
     source = (b"`define GET(x) `__``x\n`define ONE 1\n`ifdef (A && B && C && D && E)\n" +
               undef + b"`define ONE `GET(LINE__)\n`endif\n" + constants)
@@ -123,11 +133,32 @@ for condition in (b"ENABLE", b"(A && B && C && D && E)"):
     assert result.returncode == 1 and result.stdout == source, result
     assert b"changes a macro expansion" in result.stderr, result
 
-for marker in (b"// ``", b"/* `__LINE__ */", b'localparam string msg = "``";'):
-    source = (b"`define ONE 1\n" + switches + b"module m;wire a;\n" + marker +
-              b"\nlocalparam int N=`ONE;\nendmodule\n")
+# Nonempty branches force truncation. A bare include cannot form a directive
+# without a backtick parameter. Comments and strings cannot supply its value.
+for marker in (b"// ``", b"/* `__LINE__ */", b'localparam string msg = "``";',
+               b"// include", b"/* include */", b'localparam string msg = "include";'):
+    source = (b"`define GET(x) `x\n`define ONE 1\nmodule m;wire a;\n" + active_switches +
+              marker + b"\nlocalparam int N=`ONE;\nendmodule\n")
     result = format_stdin(source)
     assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+
+for marker in (b"wire \\include ;", b"`define KEY(x) x\n`define VALUE `KEY(include)",
+               b"`define KEY(include) include"):
+    source = (b"`define ONE 1\nmodule m;wire a;\n" + active_switches +
+              marker + b"\nlocalparam int N=`ONE;\nendmodule\n")
+    result = format_stdin(source)
+    assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+
+# These defaults alone trigger the conservative check, even without a
+# matching formal reference or an INNER(include) call elsewhere.
+for default in (b"`OTHER", b"{`define INNER(y) y}", b"a``b", b"include"):
+    setup = b"`define ONE 1\n`define UNUSED(d=" + default + b") d\n"
+    result = format_stdin(setup + constants)
+    assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+    source = setup + constants.replace(b"wire a;\n", b"wire a;\n" + active_switches)
+    result = format_stdin(source)
+    assert result.returncode == 1 and result.stdout == source, result
+    assert b"changes a macro expansion" in result.stderr, result
 
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
@@ -138,6 +169,143 @@ with tempfile.TemporaryDirectory() as directory:
     assert result.returncode == 0 and b"  wire a;" in result.stdout, result
     (root / "line.svh").write_bytes(b"`define LINE `__LINE__\n")
     (root / "const.svh").write_bytes(b"`define LINE 0\n")
+    # Only the all-defined configuration loads line.svh, beyond the 16 checked.
+    # A header can also override a prior integer definition.
+    for initial, body, arg in (
+        (b"", b"`x", b"include"),
+        (b"`define LINE 0\n", b"`x", b"include"),
+        (b"`define LINE 0\n", b"`inc``x", b"lude"),
+    ):
+        source = (initial + b"`define GET(x) " + body + b"\n`ifdef (A && B && C && D && E)\n"
+                  b'`define LOAD `GET(' + arg + b') "line.svh"\n'
+                  b"`else\n`define LOAD\n`endif\n`LOAD\n"
+                  b"module m;wire a;\nlocalparam int N=`LINE;\nendmodule\n")
+        result = format_stdin(source, f"--incdir={root}")
+        assert result.returncode == 1 and result.stdout == source, result
+        assert b"changes a macro expansion" in result.stderr, result
+        stable = source.replace(b";wire a;", b";\nwire a;")
+        result = format_stdin(stable, f"--incdir={root}")
+        assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+    default_setup = b'`define OUTER(d=`define INNER(y) `y "line.svh") d\n'
+    default_branch = b"`OUTER()\n`define LOAD `INNER(include)"
+    # Exercise the expansion directly, without the truncated-search fallback.
+    direct = (default_setup + default_branch + b"\n`LOAD\n"
+              b"module m;wire a;\nlocalparam int N=`LINE;\nendmodule\n")
+    result = format_stdin(direct, f"--incdir={root}")
+    assert result.returncode == 1 and result.stdout == direct, result
+    assert b"changes a macro expansion" in result.stderr, result
+    result = format_stdin(direct.replace(b"line.svh", b"const.svh"), f"--incdir={root}")
+    assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+
+    # A closing delimiter or comma can precede the reference to INNER's y.
+    # Keep the skipped branch intact so only the later LINE moves.
+    for body, declaration in (
+        (b"{`define INNER(y) 1'b0} `y \"line.svh\"", b"logic v = "),
+        (b"(`define INNER(y) 1'b0) `y \"line.svh\"", b"logic v = "),
+        (b"[`define INNER(y) 1'b0] `y \"line.svh\"", b"logic [1:0] bits;\n  logic v = bits"),
+        (b"'{`define INNER(y) 1'b0} `y \"line.svh\"", b"logic v [0:0] = "),
+        (b"{`define INNER(y) 1'b0, `y \"line.svh\" 1'b1}", b"logic [1:0] v = "),
+    ):
+        setup = b"`define OUTER(d=" + body + b") d\n"
+        branch = (b"module p;\n  " + declaration +
+                  b"`OUTER()\n`INNER(include)\n  ;\nendmodule\n")
+        tail = b"module m;wire a;\nlocalparam int N=`LINE;\nendmodule\n"
+        # Joining OUTER and INNER on one line changes where the definition ends.
+        direct = (setup + b"// verilog_format: off\n" + branch +
+                  b"// verilog_format: on\n" + tail)
+        result = format_stdin(direct, f"--incdir={root}")
+        assert result.returncode == 1 and result.stdout == direct, result
+        assert b"changes a macro expansion" in result.stderr, result
+        result = format_stdin(direct.replace(b"line.svh", b"const.svh"), f"--incdir={root}")
+        assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+        for initial in (b"", b"`define LINE 0\n"):
+            source = (initial + setup + b"`ifdef (A && B && C && D && E)\n" +
+                      branch + b"`endif\n" + tail)
+            # Limit the edit to module m so the inactive branch stays verbatim.
+            line = source.count(b"\n", 0, source.index(tail)) + 1
+            result = format_stdin(source, f"--incdir={root}", f"--lines={line}-{line}")
+            assert result.returncode == 1 and result.stdout == source, result
+            assert b"changes a macro expansion" in result.stderr, result
+            stable = source.replace(b";wire a;", b";\nwire a;")
+            result = format_stdin(stable, f"--incdir={root}", f"--lines={line}-{line + 1}")
+            assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+            # Check whole-file formatting with the conditional block protected.
+            protected = (initial + setup + b"// verilog_format: off\n"
+                         b"`ifdef (A && B && C && D && E)\n" + branch +
+                         b"`endif\n// verilog_format: on\n" + tail)
+            result = format_stdin(protected, f"--incdir={root}")
+            assert result.returncode == 1 and result.stdout == protected, result
+            assert b"changes a macro expansion" in result.stderr, result
+            stable = protected.replace(b";wire a;", b";\nwire a;")
+            result = format_stdin(stable, f"--incdir={root}")
+            assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+
+    # R1: generic paste macro receiving a directive argument synthesizes `include.
+    for initial, setup, branch in (
+        (b"`define LINE 0\n", b"`define JOIN(x,y) x``y\n",
+         b'`define LOAD `JOIN(`inc,lude) "line.svh"'),
+        (b"`define LINE 0\n", b"`define JOIN(x,y) x``y\n",
+         b'`define LOAD `JOIN(`inc, lude) "line.svh"'),
+        (b"`define LINE 0\n", b"`define JOIN(x,y) x``y\n`define ID(x) x\n",
+         b'`define LOAD `ID(`JOIN(`inc, lude)) "line.svh"'),
+        # Keyword formals, including the escaped spelling.
+        (b"", b"`define GET(type) `type\n", b'`define LOAD `GET(include) "line.svh"'),
+        (b"`define LINE 0\n", b"`define GET(type) `type\n",
+         b'`define LOAD `GET(include) "line.svh"'),
+        (b"`define LINE 0\n", b"`define GET(\\type ) `\\type \n",
+         b'`define LOAD `GET(include) "line.svh"'),
+        # Nested definitions can use either outer or inner formals.
+        (b"", b'`define MAKE(x) `define LOAD `x "line.svh"\n', b"`MAKE(include)"),
+        (b"`define LINE 0\n", b'`define MAKE(x) `define LOAD `x "line.svh"\n',
+         b"`MAKE(include)"),
+        (b"`define LINE 0\n", b'`define OUTER `define INNER(y) `y "line.svh"\n',
+         b"`OUTER\n`define LOAD `INNER(include)"),
+        # An empty argument selects a default containing a complete definition.
+        (b"`define LINE 0\n", default_setup, default_branch),
+        (b"", default_setup, default_branch),
+        # Resume OUTER's formal list at the comma after the default.
+        (b"`define LINE 0\n", b'`define OUTER(d=`define INNER(y) y, x) `x "line.svh"\n',
+         b"`define LOAD `OUTER(,include)"),
+    ):
+        source = (initial + setup + b"`ifdef (A && B && C && D && E)\n" + branch +
+                  b"\n`else\n`define LOAD\n`endif\n`LOAD\n"
+                  b"module m;wire a;\nlocalparam int N=`LINE;\nendmodule\n")
+        result = format_stdin(source, f"--incdir={root}")
+        assert result.returncode == 1 and result.stdout == source, result
+        assert b"changes a macro expansion" in result.stderr, result
+        stable = source.replace(b";wire a;", b";\nwire a;")
+        result = format_stdin(stable, f"--incdir={root}")
+        assert result.returncode == 0 and b"  wire a;" in result.stdout, result
+    (root / "str.svh").write_bytes(b'`define STR(x) `"x`"\n')
+    # In the default configuration STR names a function, so its arguments
+    # are formatted as expressions. The unexplored header stringifies them.
+    source = (b"`define STR f\n`ifdef (A && B && C && D && E)\n"
+              b'`include "str.svh"\n`endif\nmodule m;\n'
+              b"localparam N=`STR(a+b);\nendmodule\n")
+    result = format_stdin(source, f"--incdir={root}")
+    assert result.returncode == 1 and result.stdout == source, result
+    assert b"changes a macro expansion" in result.stderr, result
+    stable = source.replace(b"a+b", b"a + b")
+    result = format_stdin(stable, f"--incdir={root}")
+    assert result.returncode == 0 and b"  localparam N = `STR(a + b);" in result.stdout, result
+    # R5: standalone stringify (no include), nested parens, and multiline args.
+    for call, stable_call in (
+        (b"`STR((a+b),(c))", b"`STR((a+b), (c))"),
+        (b"`STR(\n  a+b,\n  c+d\n)", b"`STR(a+b, c+d)"),
+        (b"`STR(a,\n  b)", b"`STR(a, b)"),
+        # Only the comma spacing beyond the mismatched ')' changes.
+        (b"`STR({)},a+b)", b"`STR({)}, a+b)"),
+        (b"`STR([)],a+b)", b"`STR([)], a+b)"),
+    ):
+        source = (b"`define STR f\n`ifdef (A && B && C && D && E)\n"
+                  b'`define STR(x, y) `"x, y`"\n`endif\nmodule m;\n'
+                  b"localparam N=" + call + b";\nendmodule\n")
+        result = format_stdin(source)
+        assert result.returncode == 1 and result.stdout == source, result
+        assert b"changes a macro expansion" in result.stderr, result
+        stable = source.replace(call, stable_call)
+        result = format_stdin(stable)
+        assert result.returncode == 0 and stable_call in result.stdout, result
     for condition in (b"ENABLE", b"(A && B && C && D && E)"):
         for directive, flags in ((b"`ifdef", ()), (b"`ifndef", ("--define=ENABLE",))):
             source = (directive + b" " + condition + b'\n`define HDR "line.svh"\n'
